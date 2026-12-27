@@ -56,9 +56,16 @@ fn run_event_sender() {
             let artists = env::var("ARTISTS").unwrap_or_default();
 
             if let Some(url) = extract_spotify_track_url(&track_id, &uri) {
+                if !mark_and_should_send_track(&url) {
+                    return;
+                }
                 json!({ "action": "play", "spotify_url": url })
             } else if !title.trim().is_empty() {
                 let first_artist = artists.lines().next().unwrap_or("").trim().to_string();
+                let key = format!("{}|{}", title.trim(), first_artist);
+                if !mark_and_should_send_track(&key) {
+                    return;
+                }
                 if first_artist.is_empty() {
                     json!({ "action": "play", "title": title.trim() })
                 } else {
@@ -70,7 +77,12 @@ fn run_event_sender() {
         }
         "playing" => json!({ "action": "resume" }),
         "paused" => json!({ "action": "pause" }),
-        "stopped" => json!({ "action": "stop" }),
+        "stopped" => {
+            if should_ignore_stop_due_to_audio_key() {
+                return;
+            }
+            json!({ "action": "stop" })
+        }
         "volume_changed" => {
             let raw: f64 = match env::var("VOLUME").ok().and_then(|v| v.trim().parse().ok()) {
                 Some(n) => n,
@@ -83,10 +95,70 @@ fn run_event_sender() {
     };
 
     let endpoint = format!("{}/event", server_url);
-    let _ = ureq::post(&endpoint)
+    match ureq::post(&endpoint)
         .set("Authorization", &format!("Bearer {}", token))
         .timeout(Duration::from_secs(8))
-        .send_json(payload);
+        .send_json(payload.clone())
+    {
+        Ok(r) => {
+            if let Some(act) = payload.get("action").and_then(|v| v.as_str()) {
+                eprintln!("[EVENTO] {} -> OK ({})", act, r.status());
+            }
+        }
+        Err(e) => {
+            eprintln!("[EVENTO] Error enviando a MCServerHost: {}", e);
+        }
+    }
+}
+
+fn now_unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn state_file_path(name: &str) -> PathBuf {
+    env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("cache").join(name)))
+        .unwrap_or_else(|| PathBuf::from(name))
+}
+
+fn mark_and_should_send_track(track_key: &str) -> bool {
+    let path = state_file_path("last_track.txt");
+    let now = now_unix_secs();
+    if let Ok(prev) = fs::read_to_string(&path) {
+        let mut parts = prev.splitn(2, '|');
+        let prev_ts: u64 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+        let prev_key = parts.next().unwrap_or("");
+        // Evitar enviar duplicados dentro de 15 segundos (stderr + track_changed)
+        if prev_key == track_key && now.saturating_sub(prev_ts) < 15 {
+            return false;
+        }
+    }
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let _ = fs::write(&path, format!("{}|{}", now, track_key));
+    true
+}
+
+fn mark_audio_key_error() {
+    let path = state_file_path("audio_key_error.txt");
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let _ = fs::write(&path, now_unix_secs().to_string());
+}
+
+fn should_ignore_stop_due_to_audio_key() -> bool {
+    let path = state_file_path("audio_key_error.txt");
+    let err_ts: u64 = fs::read_to_string(&path)
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(0);
+    now_unix_secs().saturating_sub(err_ts) < 12
 }
 
 fn extract_spotify_track_url(track_id: &str, uri: &str) -> Option<String> {
@@ -358,7 +430,9 @@ fn run_speaker(exe_dir: &Path, librespot_bin: &Path, cfg: &mut AppConfig) {
     }
 
     if let Some(stderr) = child.stderr.take() {
-        thread::spawn(move || watch_runtime_stderr(stderr));
+        let srv = cfg.server_url.clone();
+        let tok = cfg.token.clone();
+        thread::spawn(move || watch_runtime_stderr(stderr, srv, tok));
     }
 
     println!();
@@ -467,15 +541,74 @@ fn watch_oauth_stream_lossy<R: io::Read>(
     }
 }
 
-fn watch_runtime_stderr<R: io::Read>(stream: R) {
+fn parse_loading_line(line: &str) -> Option<(String, String, String)> {
+    // Formato de librespot:
+    // Loading <Guayeteo> from <Caleb Calloway, Yandel, Ryan Castro> with Spotify URI <spotify:track:5InLPBsejTtvqJaMXs6YDK>
+    let start_title = line.find("Loading <")? + "Loading <".len();
+    let rest1 = &line[start_title..];
+    let end_title = rest1.find("> from <")?;
+    let title = rest1[..end_title].trim().to_string();
+
+    let rest2 = &rest1[end_title + "> from <".len()..];
+    let end_artist = rest2.find("> with Spotify URI <")?;
+    let artists = rest2[..end_artist].trim().to_string();
+
+    let rest3 = &rest2[end_artist + "> with Spotify URI <".len()..];
+    let end_uri = rest3.find('>')?;
+    let uri = rest3[..end_uri].trim().to_string();
+
+    Some((title, artists, uri))
+}
+
+fn watch_runtime_stderr<R: io::Read>(stream: R, server_url: String, token: String) {
     let reader = BufReader::new(stream);
+    let mut warned_audio_key = false;
     for line in reader.lines().map_while(Result::ok) {
-        if line.contains("Loading <")
-            || line.contains("Authenticated")
-            || line.contains("ERROR")
-            || line.contains("WARN")
+        if let Some((title, artists, uri)) = parse_loading_line(&line) {
+            println!("♫ Detectada en Spotify: {} - {}", title, artists);
+            let sp_url = extract_spotify_track_url("", &uri);
+            let (dedup_key, payload) = if let Some(url) = sp_url {
+                (url.clone(), json!({ "action": "play", "spotify_url": url }))
+            } else {
+                let first_artist = artists.split(',').next().unwrap_or("").trim().to_string();
+                let k = format!("{}|{}", title, first_artist);
+                (k, json!({ "action": "play", "title": title, "artist": first_artist }))
+            };
+
+            if mark_and_should_send_track(&dedup_key) {
+                let endpoint = format!("{}/event", server_url.trim_end_matches('/'));
+                match ureq::post(&endpoint)
+                    .set("Authorization", &format!("Bearer {}", token))
+                    .timeout(Duration::from_secs(8))
+                    .send_json(payload)
+                {
+                    Ok(r) => println!("[OK] Enviada a Minecraft ({}) -> {}", r.status(), title),
+                    Err(e) => println!("[ERROR] No se pudo enviar a Minecraft: {}", e),
+                }
+            }
+        } else if line.contains("error audio key")
+            || line.contains("Unable to load key")
+            || line.contains("Unable to read audio file")
+            || line.contains("Skipping to next track")
         {
+            mark_audio_key_error();
+            if !warned_audio_key {
+                warned_audio_key = true;
+                println!("[INFO] Spotify bloqueo la clave de audio en librespot (no afecta al audio de Minecraft).");
+            }
+        } else if line.contains("Authenticated") {
             println!("{}", line);
+        } else if line.contains("ERROR") || line.contains("WARN") {
+            // Ocultar ruido tecnico de context/audio key si no es critico
+            if !line.contains("context is not available")
+                && !line.contains("context didn't have any tracks")
+                && !line.contains("could not dispatch player event")
+                && !line.contains("setup of state failed")
+                && !line.contains("Response status code: 404")
+                && !line.contains("the provided context has no tracks")
+            {
+                println!("{}", line);
+            }
         }
     }
 }
