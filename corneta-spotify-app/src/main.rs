@@ -4,8 +4,10 @@ use std::collections::{HashSet, VecDeque};
 use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, BufReader, Write};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -143,6 +145,7 @@ enum ServerState {
 #[derive(Clone, PartialEq)]
 enum SpotifyState {
     Starting,
+    WaitingLogin,
     Connected,
     Reconnecting,
 }
@@ -167,6 +170,9 @@ struct DashboardState {
     duration_ms: u64,
     recent: VecDeque<String>,
     notice: Option<String>,
+    net_status: Option<String>,
+    firewall_needed: bool,
+    spotify_desktop_installed: bool,
     soloist_version: String,
     theme: Theme,
 }
@@ -186,6 +192,9 @@ impl DashboardState {
             duration_ms: 0,
             recent: VecDeque::with_capacity(4),
             notice: None,
+            net_status: None,
+            firewall_needed: false,
+            spotify_desktop_installed: find_spotify_desktop_exe().is_some(),
             soloist_version,
             theme: Theme::new(ansi_enabled),
         }
@@ -655,6 +664,7 @@ fn run_app(force_reset: bool, force_update: bool, verbose: bool, no_mute: bool) 
                 &logger,
                 ansi_enabled,
                 no_mute,
+                &mut stdin_hub,
             );
             match outcome {
                 SoloistExit::Normal => break,
@@ -1690,6 +1700,7 @@ enum SoloistExit {
     Crashed { ran_secs: u64 },
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_soloist_speaker(
     exe_dir: &Path,
     soloist_bin: &Path,
@@ -1698,6 +1709,7 @@ fn run_soloist_speaker(
     logger: &AppLogger,
     ansi_enabled: bool,
     no_mute: bool,
+    stdin_hub: &mut StdinHub,
 ) -> SoloistExit {
     let _ = fs::create_dir_all(soloist_data_dir);
     let _ = fs::remove_file(soloist_data_dir.join("ws.addr"));
@@ -1773,6 +1785,9 @@ fn run_soloist_speaker(
         }
     };
 
+    // Garantizar que Windows mate soloist.exe (y su crashpad) si se cierra CornetaSpotify
+    let _job_guard = attach_kill_on_close_job(&child, logger);
+
     let soloist_pid = child.id();
     logger.log(&format!(
         "soloist.exe iniciado (PID {}) para dispositivo '{}'.",
@@ -1782,10 +1797,14 @@ fn run_soloist_speaker(
     let maybe_invalid_key = Arc::new(Mutex::new(false));
     let saw_lock_error = Arc::new(Mutex::new(false));
     let token_revoked = Arc::new(Mutex::new(false));
+    let logged_in = Arc::new(AtomicBool::new(false));
+    let mdns_reannounce = Arc::new(AtomicBool::new(false));
     if let Some(stdout) = child.stdout.take() {
         let log_out = logger.clone();
         let key_flag = Arc::clone(&maybe_invalid_key);
         let lock_flag = Arc::clone(&saw_lock_error);
+        let ui_out = Arc::clone(&ui);
+        let login_out = Arc::clone(&logged_in);
         thread::spawn(move || {
             let reader = BufReader::new(stdout);
             for line in reader.lines().map_while(Result::ok) {
@@ -1797,6 +1816,15 @@ fn run_soloist_speaker(
                 if looks_like_invalid_key_log(&line) {
                     if let Ok(mut f) = key_flag.lock() {
                         *f = true;
+                    }
+                }
+                let low = line.to_lowercase();
+                if low.contains("waiting for login") && !login_out.load(Ordering::Relaxed) {
+                    if let Ok(mut s) = ui_out.lock() {
+                        if s.spotify != SpotifyState::Connected {
+                            s.spotify = SpotifyState::WaitingLogin;
+                            render_dashboard(&s, ansi_enabled);
+                        }
                     }
                 }
                 log_out.log(&format!("[soloist] {}", line));
@@ -1842,6 +1870,32 @@ fn run_soloist_speaker(
         });
     }
 
+    // Asistente anti-VPN / anti-Radmin: detecta interfaces reales, firewall y re-anuncia mDNS por LAN
+    {
+        let exe_dir_mdns = exe_dir.to_path_buf();
+        let soloist_bin_mdns = soloist_bin.to_path_buf();
+        let data_dir_mdns = soloist_data_dir.to_path_buf();
+        let ui_mdns = Arc::clone(&ui);
+        let log_mdns = logger.clone();
+        let stop_mdns = Arc::clone(&stop_flag);
+        let login_mdns = Arc::clone(&logged_in);
+        let reannounce_mdns = Arc::clone(&mdns_reannounce);
+        thread::spawn(move || {
+            run_login_and_mdns_helper(
+                soloist_pid,
+                exe_dir_mdns,
+                soloist_bin_mdns,
+                data_dir_mdns,
+                ui_mdns,
+                log_mdns,
+                stop_mdns,
+                login_mdns,
+                reannounce_mdns,
+                ansi_enabled,
+            );
+        });
+    }
+
     // Puente WebSocket hacia MCServerHost
     {
         let data_dir_bg = soloist_data_dir.to_path_buf();
@@ -1851,6 +1905,7 @@ fn run_soloist_speaker(
         let log_ws = logger.clone();
         let stop_ws = Arc::clone(&stop_flag);
         let revoked_ws = Arc::clone(&token_revoked);
+        let login_ws = Arc::clone(&logged_in);
         thread::spawn(move || {
             soloist_ws_bridge(
                 data_dir_bg,
@@ -1860,13 +1915,55 @@ fn run_soloist_speaker(
                 log_ws,
                 stop_ws,
                 revoked_ws,
+                login_ws,
                 ansi_enabled,
             );
         });
     }
 
+    let rx = stdin_hub.receiver();
     let started = Instant::now();
     let exit_status = loop {
+        while let Ok(line) = rx.try_recv() {
+            let cmd_txt = line.trim().to_ascii_lowercase();
+            match cmd_txt.as_str() {
+                "f" => {
+                    if let Ok(mut s) = ui.lock() {
+                        s.push_event("Solicitando permiso de Firewall...".to_string());
+                        render_dashboard(&s, ansi_enabled);
+                    }
+                    let ok = request_firewall_rules(exe_dir, soloist_bin, logger);
+                    if ok {
+                        mdns_reannounce.store(true, Ordering::Relaxed);
+                        if let Ok(mut s) = ui.lock() {
+                            s.firewall_needed = false;
+                            s.notice = None;
+                            s.push_event("✓ Firewall permitido para Wi-Fi".to_string());
+                            render_dashboard(&s, ansi_enabled);
+                        }
+                    } else if let Ok(mut s) = ui.lock() {
+                        s.push_event("! No se otorgó permiso de Firewall".to_string());
+                        render_dashboard(&s, ansi_enabled);
+                    }
+                }
+                "s" => {
+                    if open_spotify_desktop(logger) {
+                        if let Ok(mut s) = ui.lock() {
+                            s.push_event("Abriendo Spotify en esta PC...".to_string());
+                            render_dashboard(&s, ansi_enabled);
+                        }
+                    }
+                }
+                "r" => {
+                    mdns_reannounce.store(true, Ordering::Relaxed);
+                    if let Ok(mut s) = ui.lock() {
+                        s.push_event("Re-anunciando corneta en la red...".to_string());
+                        render_dashboard(&s, ansi_enabled);
+                    }
+                }
+                _ => {}
+            }
+        }
         if token_revoked.lock().map(|v| *v).unwrap_or(false) {
             let _ = child.kill();
             let _ = child.wait();
@@ -2153,6 +2250,7 @@ fn soloist_ws_bridge(
     logger: AppLogger,
     stop_flag: Arc<Mutex<bool>>,
     token_revoked: Arc<Mutex<bool>>,
+    logged_in: Arc<AtomicBool>,
     ansi_enabled: bool,
 ) {
     let mut last_track_key = String::new();
@@ -2183,8 +2281,14 @@ fn soloist_ws_bridge(
             Ok(pair) => {
                 logger.log(&format!("Puente WS conectado a {}.", ws_url));
                 if let Ok(mut s) = ui.lock() {
-                    s.spotify = SpotifyState::Connected;
-                    s.notice = None;
+                    if logged_in.load(Ordering::Relaxed) {
+                        s.spotify = SpotifyState::Connected;
+                        s.notice = None;
+                    } else if s.spotify == SpotifyState::Starting
+                        || s.spotify == SpotifyState::Reconnecting
+                    {
+                        s.spotify = SpotifyState::WaitingLogin;
+                    }
                     render_dashboard(&s, ansi_enabled);
                 }
                 pair
@@ -2202,6 +2306,44 @@ fn soloist_ws_bridge(
             match socket.read() {
                 Ok(Message::Text(txt)) => {
                     if let Ok(msg) = serde_json::from_str::<Value>(&txt) {
+                        let ev = msg
+                            .get("type")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_lowercase();
+                        let implies_login = matches!(ev.as_str(), "track_changed" | "volume_changed")
+                            || (ev == "playback_changed"
+                                && msg
+                                    .get("status")
+                                    .and_then(|v| v.as_str())
+                                    .map(|st| !st.is_empty())
+                                    .unwrap_or(false))
+                            || (ev == "playback_state"
+                                && (msg.get("item").map(|i| !i.is_null()).unwrap_or(false)
+                                    || msg
+                                        .get("track")
+                                        .map(|i| !i.is_null())
+                                        .unwrap_or(false)
+                                    || msg
+                                        .get("status")
+                                        .and_then(|v| v.as_str())
+                                        .map(|st| matches!(st, "playing" | "paused"))
+                                        .unwrap_or(false)));
+                        if implies_login && !logged_in.swap(true, Ordering::Relaxed) {
+                            if let Ok(mut s) = ui.lock() {
+                                s.spotify = SpotifyState::Connected;
+                                s.firewall_needed = false;
+                                s.net_status = None;
+                                if s.notice
+                                    .as_deref()
+                                    .map(|n| n.contains("Firewall"))
+                                    .unwrap_or(false)
+                                {
+                                    s.notice = None;
+                                }
+                                render_dashboard(&s, ansi_enabled);
+                            }
+                        }
                         handle_soloist_event(
                             &msg,
                             &server_url,
@@ -2767,10 +2909,10 @@ fn render_dashboard(s: &DashboardState, ansi_enabled: bool) {
 
     println!();
     println!("  {}{}{}", t.green("╭"), t.green(&border), t.green("╮"));
-    let status_badge = if s.spotify == SpotifyState::Connected {
-        "ACTIVA"
-    } else {
-        "CONECTANDO"
+    let status_badge = match s.spotify {
+        SpotifyState::Connected => "ACTIVA",
+        SpotifyState::WaitingLogin => "VINCULANDO",
+        _ => "CONECTANDO",
     };
     let head_plain = format!("♫  CornetaSpotify  •  {}", status_badge);
     let head_styled = format!(
@@ -2809,6 +2951,7 @@ fn render_dashboard(s: &DashboardState, ansi_enabled: bool) {
     // Spotify
     let (sp_txt, sp_styled) = match s.spotify {
         SpotifyState::Starting => ("● Iniciando...", t.yellow("● Iniciando...")),
+        SpotifyState::WaitingLogin => ("● Esperando vínculo en Spotify", t.yellow("● Esperando vínculo en Spotify")),
         SpotifyState::Connected => ("● Listo para elegir", t.bold_green("● Listo para elegir")),
         SpotifyState::Reconnecting => ("● Reconectando...", t.yellow("● Reconectando...")),
     };
@@ -2818,6 +2961,17 @@ fn render_dashboard(s: &DashboardState, ansi_enabled: bool) {
         &sp_plain,
         &format!("{}  {}", t.gray("Spotify:    "), sp_styled),
     );
+
+    // Estado de red LAN/VPN (solo visible mientras espera el primer vínculo)
+    if let Some(ref net_txt) = s.net_status {
+        let net_short = truncate_chars(net_txt, 40);
+        let net_plain = format!("Red LAN:      {}", net_short);
+        box_line(
+            t,
+            &net_plain,
+            &format!("{}  {}", t.gray("Red LAN:    "), t.cyan(&net_short)),
+        );
+    }
 
     // Audio en tu PC (auto-mute)
     let (m_txt, m_styled) = match s.mute {
@@ -2918,6 +3072,20 @@ fn render_dashboard(s: &DashboardState, ansi_enabled: bool) {
     box_line(t, h1, &t.gray(h1));
     box_line(t, &h2, &t.gray(&h2));
     box_line(t, h3, &t.gray(h3));
+    if s.spotify == SpotifyState::WaitingLogin {
+        box_line(t, "", "");
+        box_line(t, "Si no aparece la corneta:", &t.bold_white("Si no aparece la corneta:"));
+        if s.firewall_needed {
+            let f_line = "  [F + Enter] Permitir en Firewall (para celular)";
+            box_line(t, f_line, &t.yellow(f_line));
+        }
+        if s.spotify_desktop_installed {
+            let s_line = "  [S + Enter] Abrir Spotify en esta PC";
+            box_line(t, s_line, &t.cyan(s_line));
+        }
+        let r_line = "  [R + Enter] Re-anunciar corneta en el Wi-Fi";
+        box_line(t, r_line, &t.gray(r_line));
+    }
     box_line(t, "", "");
     let foot = "Deja esta ventana abierta mientras juegas.";
     box_line(t, foot, &t.gray(foot));
@@ -3733,4 +3901,1003 @@ struct SingleInstanceGuard;
 #[cfg(not(windows))]
 fn acquire_single_instance_guard() -> Option<SingleInstanceGuard> {
     Some(SingleInstanceGuard)
+}
+
+// --- ANTI-VPN / ANTI-RADMIN: PUENTE mDNS POR INTERFAZ REAL + FIREWALL + JOB OBJECT ---
+#[derive(Debug, Clone, Deserialize, Default)]
+struct NetInterfaceInfo {
+    #[serde(default)]
+    alias: String,
+    #[serde(default)]
+    description: String,
+    #[serde(default)]
+    ip: String,
+    #[serde(default)]
+    metric: u32,
+    #[serde(default)]
+    has_gateway: bool,
+    #[serde(default)]
+    category: String,
+}
+
+#[derive(Debug, Clone, Default)]
+struct NetworkSummary {
+    lan_interfaces: Vec<NetInterfaceInfo>,
+    vpn_interfaces: Vec<NetInterfaceInfo>,
+    vpn_taking_priority: bool,
+    firewall_soloist_ok: bool,
+    firewall_corneta_ok: bool,
+    is_admin: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+struct RawNetReport {
+    #[serde(default)]
+    interfaces: Vec<NetInterfaceInfo>,
+    #[serde(default)]
+    fw_soloist: bool,
+    #[serde(default)]
+    fw_corneta: bool,
+    #[serde(default)]
+    is_admin: bool,
+}
+
+fn is_vpn_or_virtual_iface(iface: &NetInterfaceInfo) -> bool {
+    let text = format!("{} {}", iface.alias, iface.description).to_lowercase();
+    const KEYWORDS: &[&str] = &[
+        "radmin",
+        "hamachi",
+        "tailscale",
+        "zerotier",
+        "wireguard",
+        "openvpn",
+        "wintun",
+        "tap-",
+        "tap ",
+        "tun",
+        "vpn",
+        "proton",
+        "nordlynx",
+        "mullvad",
+        "expressvpn",
+        "surfshark",
+        "cyberghost",
+        "softether",
+        "vmware",
+        "virtualbox",
+        "vbox",
+        "vethernet",
+        "hyper-v",
+        "bluetooth",
+        "pseudo",
+        "teredo",
+        "loopback",
+        "docker",
+        "wsl",
+        "npcap",
+        "anyconnect",
+        "fortinet",
+        "pangp",
+        "globalprotect",
+        "pulse secure",
+    ];
+    KEYWORDS.iter().any(|k| text.contains(k))
+}
+
+fn is_usable_ipv4(ip: &str) -> Option<Ipv4Addr> {
+    let parsed: Ipv4Addr = ip.trim().parse().ok()?;
+    let o = parsed.octets();
+    if parsed.is_loopback() || parsed.is_unspecified() || (o[0] == 169 && o[1] == 254) {
+        return None;
+    }
+    Some(parsed)
+}
+
+#[cfg(windows)]
+fn discover_network_info(exe_dir: &Path, soloist_bin: &Path, logger: &AppLogger) -> NetworkSummary {
+    let self_exe = env::current_exe().unwrap_or_else(|_| exe_dir.join("CornetaSpotify.exe"));
+    let soloist_esc = soloist_bin.to_string_lossy().replace('\'', "''");
+    let corneta_esc = self_exe.to_string_lossy().replace('\'', "''");
+    let script = format!(
+        "$ErrorActionPreference = 'SilentlyContinue'\n\
+         $ifaces = @()\n\
+         $ips = Get-NetIPAddress -AddressFamily IPv4 | Where-Object {{ $_.IPAddress -ne '127.0.0.1' -and $_.IPAddress -notlike '169.254.*' }}\n\
+         foreach ($ip in $ips) {{\n\
+           $ni = Get-NetIPInterface -InterfaceIndex $ip.InterfaceIndex -AddressFamily IPv4 | Select-Object -First 1\n\
+           if (-not $ni -or $ni.ConnectionState -ne 'Connected') {{ continue }}\n\
+           $ad = Get-NetAdapter -InterfaceIndex $ip.InterfaceIndex | Select-Object -First 1\n\
+           $gw = Get-NetRoute -InterfaceIndex $ip.InterfaceIndex -DestinationPrefix '0.0.0.0/0' | Select-Object -First 1\n\
+           $pr = Get-NetConnectionProfile -InterfaceIndex $ip.InterfaceIndex | Select-Object -First 1\n\
+           $ifaces += @{{\n\
+             alias = [string]$ip.InterfaceAlias\n\
+             description = [string]$(if ($ad) {{ $ad.InterfaceDescription }} else {{ '' }})\n\
+             ip = [string]$ip.IPAddress\n\
+             metric = [uint32]$(if ($ni.InterfaceMetric) {{ $ni.InterfaceMetric }} else {{ 999 }})\n\
+             has_gateway = [bool]($null -ne $gw)\n\
+             category = [string]$(if ($pr) {{ $pr.NetworkCategory }} else {{ 'Unknown' }})\n\
+           }}\n\
+         }}\n\
+         function Test-FwAllow([string]$prog) {{\n\
+           $filters = Get-NetFirewallApplicationFilter | Where-Object {{ $_.Program -and ($_.Program -ieq $prog) }}\n\
+           foreach ($f in $filters) {{\n\
+             $r = $f | Get-NetFirewallRule\n\
+             if ($r -and $r.Enabled -eq 'True' -and $r.Direction -eq 'Inbound' -and $r.Action -eq 'Allow') {{ return $true }}\n\
+           }}\n\
+           return $false\n\
+         }}\n\
+         $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)\n\
+         $out = @{{\n\
+           interfaces = @($ifaces)\n\
+           fw_soloist = [bool](Test-FwAllow '{soloist}')\n\
+           fw_corneta = [bool](Test-FwAllow '{corneta}')\n\
+           is_admin = [bool]$isAdmin\n\
+         }}\n\
+         $out | ConvertTo-Json -Depth 4 -Compress",
+        soloist = soloist_esc,
+        corneta = corneta_esc
+    );
+
+    let mut cmd = Command::new("powershell");
+    cmd.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &script])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    hide_window(&mut cmd);
+
+    let raw = match cmd.output() {
+        Ok(o) => String::from_utf8_lossy(&o.stdout).trim().to_string(),
+        Err(e) => {
+            logger.log(&format!("No se pudo inspeccionar interfaces de red: {}", e));
+            return NetworkSummary::default();
+        }
+    };
+    let report: RawNetReport = match serde_json::from_str(&raw) {
+        Ok(r) => r,
+        Err(e) => {
+            logger.log(&format!("Error leyendo JSON de red: {}", e));
+            return NetworkSummary::default();
+        }
+    };
+
+    let mut lan_interfaces = Vec::new();
+    let mut vpn_interfaces = Vec::new();
+    for iface in report.interfaces {
+        if is_usable_ipv4(&iface.ip).is_none() {
+            continue;
+        }
+        if is_vpn_or_virtual_iface(&iface) {
+            vpn_interfaces.push(iface);
+        } else {
+            lan_interfaces.push(iface);
+        }
+    }
+
+    lan_interfaces.sort_by(|a, b| b.has_gateway.cmp(&a.has_gateway).then(a.metric.cmp(&b.metric)));
+    let best_lan_metric = lan_interfaces.first().map(|i| i.metric).unwrap_or(u32::MAX);
+    let vpn_taking_priority = vpn_interfaces.iter().any(|v| v.metric < best_lan_metric);
+
+    NetworkSummary {
+        lan_interfaces,
+        vpn_interfaces,
+        vpn_taking_priority,
+        firewall_soloist_ok: report.fw_soloist,
+        firewall_corneta_ok: report.fw_corneta,
+        is_admin: report.is_admin,
+    }
+}
+
+#[cfg(not(windows))]
+fn discover_network_info(_exe_dir: &Path, _soloist_bin: &Path, _logger: &AppLogger) -> NetworkSummary {
+    NetworkSummary::default()
+}
+
+#[cfg(windows)]
+fn build_firewall_script(exe_dir: &Path, soloist_bin: &Path) -> String {
+    let self_exe = env::current_exe().unwrap_or_else(|_| exe_dir.join("CornetaSpotify.exe"));
+    let soloist_esc = soloist_bin.to_string_lossy().replace('\'', "''");
+    let corneta_esc = self_exe.to_string_lossy().replace('\'', "''");
+    format!(
+        "$ErrorActionPreference = 'SilentlyContinue'\n\
+         Remove-NetFirewallRule -DisplayName 'CornetaJBL Soloist TCP' -ErrorAction SilentlyContinue\n\
+         Remove-NetFirewallRule -DisplayName 'CornetaJBL Soloist UDP' -ErrorAction SilentlyContinue\n\
+         Remove-NetFirewallRule -DisplayName 'CornetaJBL mDNS UDP' -ErrorAction SilentlyContinue\n\
+         $ErrorActionPreference = 'Stop'\n\
+         New-NetFirewallRule -DisplayName 'CornetaJBL Soloist TCP' -Direction Inbound -Protocol TCP -Program '{soloist}' -Action Allow -Profile Domain,Private,Public | Out-Null\n\
+         New-NetFirewallRule -DisplayName 'CornetaJBL Soloist UDP' -Direction Inbound -Protocol UDP -Program '{soloist}' -Action Allow -Profile Domain,Private,Public | Out-Null\n\
+         New-NetFirewallRule -DisplayName 'CornetaJBL mDNS UDP' -Direction Inbound -Protocol UDP -LocalPort 5353 -Program '{corneta}' -Action Allow -Profile Domain,Private,Public | Out-Null",
+        soloist = soloist_esc,
+        corneta = corneta_esc
+    )
+}
+
+#[cfg(windows)]
+fn add_firewall_rules_directly(exe_dir: &Path, soloist_bin: &Path, logger: &AppLogger) -> bool {
+    let script = build_firewall_script(exe_dir, soloist_bin);
+    let mut cmd = Command::new("powershell");
+    cmd.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &script])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    hide_window(&mut cmd);
+    match cmd.output() {
+        Ok(o) if o.status.success() => {
+            logger.log("Reglas de Firewall creadas automáticamente (modo Administrador).");
+            true
+        }
+        Ok(o) => {
+            let err = String::from_utf8_lossy(&o.stderr);
+            logger.log(&format!("No se pudieron crear reglas de Firewall: {}", err.trim()));
+            false
+        }
+        Err(e) => {
+            logger.log(&format!("Error ejecutando Firewall PowerShell: {}", e));
+            false
+        }
+    }
+}
+
+#[cfg(windows)]
+fn request_firewall_rules(exe_dir: &Path, soloist_bin: &Path, logger: &AppLogger) -> bool {
+    let tmp_script = env::temp_dir().join("corneta_firewall_setup.ps1");
+    let script = build_firewall_script(exe_dir, soloist_bin);
+    if fs::write(&tmp_script, script).is_err() {
+        return false;
+    }
+    let tmp_esc = tmp_script.to_string_lossy().replace('\'', "''");
+    let launcher = format!(
+        "try {{ $f = '\"' + '{file}' + '\"'; $p = Start-Process powershell -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File',$f -Verb RunAs -Wait -PassThru; exit $p.ExitCode }} catch {{ exit 1 }}",
+        file = tmp_esc
+    );
+    let mut cmd = Command::new("powershell");
+    cmd.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &launcher])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    hide_window(&mut cmd);
+    let ok = cmd.status().map(|st| st.success()).unwrap_or(false);
+    let _ = fs::remove_file(&tmp_script);
+    if ok {
+        logger.log("Reglas de Firewall de Windows creadas correctamente.");
+    } else {
+        logger.log("Permiso UAC de Firewall cancelado o fallido.");
+    }
+    ok
+}
+
+#[cfg(not(windows))]
+fn add_firewall_rules_directly(_exe_dir: &Path, _soloist_bin: &Path, _logger: &AppLogger) -> bool {
+    true
+}
+
+#[cfg(not(windows))]
+fn request_firewall_rules(_exe_dir: &Path, _soloist_bin: &Path, _logger: &AppLogger) -> bool {
+    false
+}
+
+fn find_spotify_desktop_exe() -> Option<PathBuf> {
+    if let Ok(appdata) = env::var("APPDATA") {
+        let p = PathBuf::from(appdata).join("Spotify").join("Spotify.exe");
+        if p.exists() {
+            return Some(p);
+        }
+    }
+    if let Ok(local) = env::var("LOCALAPPDATA") {
+        let p = PathBuf::from(local)
+            .join("Microsoft")
+            .join("WindowsApps")
+            .join("Spotify.exe");
+        if p.exists() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn open_spotify_desktop(logger: &AppLogger) -> bool {
+    let Some(exe) = find_spotify_desktop_exe() else {
+        return false;
+    };
+    let mut cmd = Command::new(&exe);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    match cmd.spawn() {
+        Ok(_) => {
+            logger.log(&format!("Abierta app de escritorio de Spotify: {}", exe.display()));
+            true
+        }
+        Err(e) => {
+            logger.log(&format!("No se pudo abrir Spotify Desktop: {}", e));
+            false
+        }
+    }
+}
+
+fn check_soloist_logged_in(soloist_bin: &Path, data_dir: &Path) -> Option<bool> {
+    let mut cmd = Command::new(soloist_bin);
+    cmd.args(["ctl", "status", "--data-dir"])
+        .arg(data_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    hide_window(&mut cmd);
+    let out = cmd.output().ok()?;
+    let txt = String::from_utf8_lossy(&out.stdout).to_lowercase();
+    if txt.contains("logged in: yes") {
+        Some(true)
+    } else if txt.contains("logged in: no") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+#[cfg(windows)]
+fn find_soloist_zeroconf_info(
+    soloist_pid: u32,
+    data_dir: &Path,
+    logger: &AppLogger,
+) -> Option<(u16, String)> {
+    let ws_port: u16 = fs::read_to_string(data_dir.join("ws.port"))
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(0);
+    let script = format!(
+        "$ErrorActionPreference = 'SilentlyContinue'\n\
+         Get-NetTCPConnection -OwningProcess {pid} -State Listen | Where-Object {{ $_.LocalAddress -eq '0.0.0.0' -or $_.LocalAddress -eq '::' }} | Select-Object -ExpandProperty LocalPort",
+        pid = soloist_pid
+    );
+    let mut cmd = Command::new("powershell");
+    cmd.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &script])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    hide_window(&mut cmd);
+    let out = cmd.output().ok()?;
+    let txt = String::from_utf8_lossy(&out.stdout);
+    let fallback_id = fs::read_to_string(data_dir.join(".device_id"))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+
+    for line in txt.lines() {
+        let Ok(port) = line.trim().parse::<u16>() else {
+            continue;
+        };
+        if port == 0 || port == ws_port {
+            continue;
+        }
+        let url = format!("http://127.0.0.1:{}/zc?action=getInfo", port);
+        if let Ok(resp) = ureq::get(&url).timeout(Duration::from_secs(2)).call() {
+            if let Ok(val) = resp.into_json::<Value>() {
+                let dev_id = val
+                    .get("deviceID")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(&fallback_id)
+                    .trim()
+                    .to_string();
+                if !dev_id.is_empty() {
+                    logger.log(&format!(
+                        "Zeroconf local detectado en puerto {} (deviceID={}).",
+                        port, dev_id
+                    ));
+                    return Some((port, dev_id));
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(not(windows))]
+fn find_soloist_zeroconf_info(
+    _soloist_pid: u32,
+    _data_dir: &Path,
+    _logger: &AppLogger,
+) -> Option<(u16, String)> {
+    None
+}
+
+#[cfg(windows)]
+fn open_lan_mdns_socket(lan_ip: Ipv4Addr) -> io::Result<UdpSocket> {
+    use std::ffi::c_int;
+    use std::os::windows::io::{FromRawSocket, RawSocket};
+
+    const AF_INET: c_int = 2;
+    const SOCK_DGRAM: c_int = 2;
+    const IPPROTO_UDP: c_int = 17;
+    const IPPROTO_IP: c_int = 0;
+    const SOL_SOCKET: c_int = 0xFFFF;
+    const SO_REUSEADDR: c_int = 0x0004;
+    const IP_MULTICAST_IF: c_int = 9; // ws2ipdef.h
+    const INVALID_SOCKET: usize = !0usize;
+
+    #[repr(C)]
+    struct SockAddrIn {
+        sin_family: u16,
+        sin_port: u16,
+        sin_addr: [u8; 4],
+        sin_zero: [u8; 8],
+    }
+
+    #[link(name = "ws2_32")]
+    extern "system" {
+        fn socket(af: c_int, sock_type: c_int, protocol: c_int) -> usize;
+        fn setsockopt(
+            s: usize,
+            level: c_int,
+            optname: c_int,
+            optval: *const u8,
+            optlen: c_int,
+        ) -> c_int;
+        fn bind(s: usize, name: *const SockAddrIn, namelen: c_int) -> c_int;
+        fn closesocket(s: usize) -> c_int;
+        fn WSAGetLastError() -> c_int;
+    }
+
+    // Asegura que std inicialice Winsock (WSAStartup) de forma segura
+    let _ = UdpSocket::bind("127.0.0.1:0");
+
+    let raw = unsafe { socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP) };
+    if raw == INVALID_SOCKET {
+        return Err(io::Error::from_raw_os_error(unsafe { WSAGetLastError() }));
+    }
+
+    let reuse: u32 = 1;
+    let res_reuse = unsafe {
+        setsockopt(
+            raw,
+            SOL_SOCKET,
+            SO_REUSEADDR,
+            (&reuse as *const u32) as *const u8,
+            std::mem::size_of::<u32>() as c_int,
+        )
+    };
+    if res_reuse != 0 {
+        let code = unsafe { WSAGetLastError() };
+        unsafe { closesocket(raw) };
+        return Err(io::Error::from_raw_os_error(code));
+    }
+
+    let addr = SockAddrIn {
+        sin_family: AF_INET as u16,
+        sin_port: 5353u16.to_be(),
+        sin_addr: lan_ip.octets(),
+        sin_zero: [0u8; 8],
+    };
+    let res_bind = unsafe { bind(raw, &addr, std::mem::size_of::<SockAddrIn>() as c_int) };
+    if res_bind != 0 {
+        let code = unsafe { WSAGetLastError() };
+        unsafe { closesocket(raw) };
+        return Err(io::Error::from_raw_os_error(code));
+    }
+
+    let ip_octets = lan_ip.octets();
+    let res_if = unsafe { setsockopt(raw, IPPROTO_IP, IP_MULTICAST_IF, ip_octets.as_ptr(), 4) };
+    if res_if != 0 {
+        let code = unsafe { WSAGetLastError() };
+        unsafe { closesocket(raw) };
+        return Err(io::Error::from_raw_os_error(code));
+    }
+
+    let sock = unsafe { UdpSocket::from_raw_socket(raw as RawSocket) };
+    sock.join_multicast_v4(&Ipv4Addr::new(224, 0, 0, 251), &lan_ip)?;
+    let _ = sock.set_multicast_ttl_v4(255);
+    let _ = sock.set_multicast_loop_v4(true);
+    let _ = sock.set_read_timeout(Some(Duration::from_millis(350)));
+    Ok(sock)
+}
+
+fn push_dns_name(buf: &mut Vec<u8>, name: &str) {
+    for label in name.split('.') {
+        if label.is_empty() {
+            continue;
+        }
+        let bytes = label.as_bytes();
+        let len = bytes.len().min(63);
+        buf.push(len as u8);
+        buf.extend_from_slice(&bytes[..len]);
+    }
+    buf.push(0);
+}
+
+fn build_mdns_response(
+    lan_ip: Ipv4Addr,
+    zc_port: u16,
+    instance_fqdn: &str,
+    host_fqdn: &str,
+    ttl: u32,
+) -> Vec<u8> {
+    let mut pkt = Vec::with_capacity(280);
+    // Header DNS: ID=0, QR=1|AA=1 (0x8400), QD=0, AN=4, NS=0, AR=0
+    pkt.extend_from_slice(&[
+        0x00, 0x00, 0x84, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00,
+    ]);
+    let ttl_bytes = ttl.to_be_bytes();
+
+    // 1. PTR: _spotify-connect._tcp.local. -> <instance_fqdn> (sin cache-flush)
+    push_dns_name(&mut pkt, "_spotify-connect._tcp.local.");
+    pkt.extend_from_slice(&0x000Cu16.to_be_bytes());
+    pkt.extend_from_slice(&0x0001u16.to_be_bytes());
+    pkt.extend_from_slice(&ttl_bytes);
+    let mut rdata = Vec::new();
+    push_dns_name(&mut rdata, instance_fqdn);
+    pkt.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+    pkt.extend_from_slice(&rdata);
+
+    // 2. SRV: <instance_fqdn> -> 0 0 <zc_port> <host_fqdn> (cache-flush)
+    push_dns_name(&mut pkt, instance_fqdn);
+    pkt.extend_from_slice(&0x0021u16.to_be_bytes());
+    pkt.extend_from_slice(&0x8001u16.to_be_bytes());
+    pkt.extend_from_slice(&ttl_bytes);
+    rdata.clear();
+    rdata.extend_from_slice(&0u16.to_be_bytes());
+    rdata.extend_from_slice(&0u16.to_be_bytes());
+    rdata.extend_from_slice(&zc_port.to_be_bytes());
+    push_dns_name(&mut rdata, host_fqdn);
+    pkt.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+    pkt.extend_from_slice(&rdata);
+
+    // 3. TXT: <instance_fqdn> -> CPath=/zc, VERSION=1.0, Stack=SP (cache-flush)
+    push_dns_name(&mut pkt, instance_fqdn);
+    pkt.extend_from_slice(&0x0010u16.to_be_bytes());
+    pkt.extend_from_slice(&0x8001u16.to_be_bytes());
+    pkt.extend_from_slice(&ttl_bytes);
+    rdata.clear();
+    for entry in [b"CPath=/zc".as_slice(), b"VERSION=1.0".as_slice(), b"Stack=SP".as_slice()] {
+        rdata.push(entry.len() as u8);
+        rdata.extend_from_slice(entry);
+    }
+    pkt.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+    pkt.extend_from_slice(&rdata);
+
+    // 4. A: <host_fqdn> -> <lan_ip> (cache-flush)
+    push_dns_name(&mut pkt, host_fqdn);
+    pkt.extend_from_slice(&0x0001u16.to_be_bytes());
+    pkt.extend_from_slice(&0x8001u16.to_be_bytes());
+    pkt.extend_from_slice(&ttl_bytes);
+    pkt.extend_from_slice(&4u16.to_be_bytes());
+    pkt.extend_from_slice(&lan_ip.octets());
+
+    pkt
+}
+
+fn read_dns_name(pkt: &[u8], start: usize) -> Option<(String, usize)> {
+    let mut pos = start;
+    let mut end_pos = None;
+    let mut labels = Vec::new();
+    let mut jumps = 0usize;
+
+    loop {
+        if pos >= pkt.len() {
+            return None;
+        }
+        let len = pkt[pos];
+        if len == 0 {
+            let next = pos + 1;
+            return Some((labels.join(".").to_ascii_lowercase(), end_pos.unwrap_or(next)));
+        }
+        if (len & 0xC0) == 0xC0 {
+            if pos + 1 >= pkt.len() || jumps >= 16 {
+                return None;
+            }
+            let ptr = (((len & 0x3F) as usize) << 8) | (pkt[pos + 1] as usize);
+            if end_pos.is_none() {
+                end_pos = Some(pos + 2);
+            }
+            pos = ptr;
+            jumps += 1;
+            continue;
+        }
+        if (len & 0xC0) != 0 {
+            return None;
+        }
+        let llen = len as usize;
+        let s_start = pos + 1;
+        let s_end = s_start + llen;
+        if s_end > pkt.len() {
+            return None;
+        }
+        let label = std::str::from_utf8(&pkt[s_start..s_end]).ok()?;
+        labels.push(label.to_string());
+        pos = s_end;
+    }
+}
+
+fn parse_dns_questions(pkt: &[u8]) -> Vec<(String, u16, bool)> {
+    let mut out = Vec::new();
+    if pkt.len() < 12 || (pkt[2] & 0x80) != 0 {
+        return out;
+    }
+    let qdcount = u16::from_be_bytes([pkt[4], pkt[5]]) as usize;
+    let mut pos = 12usize;
+    for _ in 0..qdcount.min(16) {
+        let Some((name, next)) = read_dns_name(pkt, pos) else {
+            break;
+        };
+        if next + 4 > pkt.len() {
+            break;
+        }
+        let qtype = u16::from_be_bytes([pkt[next], pkt[next + 1]]);
+        let qclass = u16::from_be_bytes([pkt[next + 2], pkt[next + 3]]);
+        let unicast = (qclass & 0x8000) != 0;
+        out.push((name, qtype, unicast));
+        pos = next + 4;
+    }
+    out
+}
+
+#[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
+fn run_login_and_mdns_helper(
+    soloist_pid: u32,
+    exe_dir: PathBuf,
+    soloist_bin: PathBuf,
+    data_dir: PathBuf,
+    ui: Arc<Mutex<DashboardState>>,
+    logger: AppLogger,
+    stop_flag: Arc<Mutex<bool>>,
+    logged_in: Arc<AtomicBool>,
+    reannounce: Arc<AtomicBool>,
+    ansi_enabled: bool,
+) {
+    let mcast_dest = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(224, 0, 0, 251), 5353));
+    let mut last_status_check = Instant::now() - Duration::from_secs(10);
+    let mut last_net_scan = Instant::now() - Duration::from_secs(60);
+    let mut last_announce = Instant::now() - Duration::from_secs(10);
+    let mut zc_info: Option<(u16, String)> = None;
+    let mut sockets: Vec<(Ipv4Addr, UdpSocket, String, String, String)> = Vec::new();
+    let mut logged_waiting = false;
+    let mut buf = [0u8; 1500];
+
+    while !stop_flag.lock().map(|v| *v).unwrap_or(true) {
+        if logged_in.load(Ordering::Relaxed) {
+            break;
+        }
+
+        // 1. Verificar periódicamente si Soloist ya quedó vinculado (ctl status)
+        if last_status_check.elapsed() >= Duration::from_secs(2) {
+            last_status_check = Instant::now();
+            match check_soloist_logged_in(&soloist_bin, &data_dir) {
+                Some(true) => {
+                    logged_in.store(true, Ordering::Relaxed);
+                    break;
+                }
+                Some(false) => {
+                    if !logged_waiting {
+                        logged_waiting = true;
+                        if let Ok(mut s) = ui.lock() {
+                            if s.spotify != SpotifyState::Connected {
+                                s.spotify = SpotifyState::WaitingLogin;
+                                render_dashboard(&s, ansi_enabled);
+                            }
+                        }
+                    }
+                }
+                None => {}
+            }
+        }
+
+        // 2. Descubrir puerto Zeroconf y deviceID real de soloist.exe
+        if zc_info.is_none() {
+            zc_info = find_soloist_zeroconf_info(soloist_pid, &data_dir, &logger);
+            if zc_info.is_none() {
+                thread::sleep(Duration::from_millis(500));
+                continue;
+            }
+        }
+        let (zc_port, ref device_id) = *zc_info.as_ref().unwrap();
+
+        let force_rescan = reannounce.swap(false, Ordering::Relaxed);
+        // 3. Escanear interfaces reales (sin VPN/Radmin/APIPA) y estado del Firewall
+        if force_rescan || last_net_scan.elapsed() >= Duration::from_secs(20) {
+            last_net_scan = Instant::now();
+            let mut summary = discover_network_info(&exe_dir, &soloist_bin, &logger);
+
+            if (!summary.firewall_soloist_ok || !summary.firewall_corneta_ok) && summary.is_admin {
+                if add_firewall_rules_directly(&exe_dir, &soloist_bin, &logger) {
+                    summary.firewall_soloist_ok = true;
+                    summary.firewall_corneta_ok = true;
+                }
+            }
+
+            let short_id: String = device_id
+                .to_ascii_lowercase()
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric())
+                .take(8)
+                .collect();
+            let short_id = if short_id.is_empty() {
+                "corneta".to_string()
+            } else {
+                short_id
+            };
+            let instance_fqdn = format!("corneta-{}._spotify-connect._tcp.local.", short_id);
+            let host_fqdn = format!("corneta-{}.local.", short_id);
+            let raw_dev_fqdn = format!("{}._spotify-connect._tcp.local", device_id.to_ascii_lowercase());
+
+            sockets.clear();
+            let mut active_lan_labels = Vec::new();
+            for iface in &summary.lan_interfaces {
+                let Some(lan_ip) = is_usable_ipv4(&iface.ip) else {
+                    continue;
+                };
+                match open_lan_mdns_socket(lan_ip) {
+                    Ok(sock) => {
+                        let pkt = build_mdns_response(lan_ip, zc_port, &instance_fqdn, &host_fqdn, 120);
+                        let _ = sock.send_to(&pkt, mcast_dest);
+                        active_lan_labels.push(format!("{} ({})", iface.alias, lan_ip));
+                        sockets.push((
+                            lan_ip,
+                            sock,
+                            instance_fqdn.clone(),
+                            host_fqdn.clone(),
+                            raw_dev_fqdn.clone(),
+                        ));
+                    }
+                    Err(e) => {
+                        logger.log(&format!(
+                            "No se pudo abrir mDNS en {} ({}): {}",
+                            iface.alias, lan_ip, e
+                        ));
+                    }
+                }
+            }
+
+            logger.log(&format!(
+                "Red LAN detectada: {:?} | VPNs: {} (prioridad VPN={}) | FW soloist={} corneta={}",
+                active_lan_labels,
+                summary
+                    .vpn_interfaces
+                    .iter()
+                    .map(|v| format!("{}({})", v.alias, v.ip))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                summary.vpn_taking_priority,
+                summary.firewall_soloist_ok,
+                summary.firewall_corneta_ok
+            ));
+
+            let net_label = if let Some(first) = summary.lan_interfaces.first() {
+                if summary.vpn_taking_priority {
+                    format!("{} {} (VPN aislada)", first.alias, first.ip)
+                } else if !summary.vpn_interfaces.is_empty() {
+                    format!("{} {} (puente LAN activo)", first.alias, first.ip)
+                } else {
+                    format!("{} {} (anuncio LAN activo)", first.alias, first.ip)
+                }
+            } else {
+                "Solo local (sin Wi-Fi/Ethernet)".to_string()
+            };
+
+            let fw_missing = (!summary.firewall_soloist_ok || !summary.firewall_corneta_ok)
+                && !summary.lan_interfaces.is_empty();
+
+            if let Ok(mut s) = ui.lock() {
+                if !logged_in.load(Ordering::Relaxed) {
+                    s.net_status = Some(net_label);
+                    s.firewall_needed = fw_missing;
+                    if fw_missing {
+                        s.notice = Some(
+                            "Pulsa F + Enter para permitir el Firewall (si usas el celular)."
+                                .to_string(),
+                        );
+                    } else if s
+                        .notice
+                        .as_deref()
+                        .map(|n| n.contains("Firewall"))
+                        .unwrap_or(false)
+                    {
+                        s.notice = None;
+                    }
+                    render_dashboard(&s, ansi_enabled);
+                }
+            }
+            last_announce = Instant::now();
+        }
+
+        // 4. Anuncio periódico mDNS en cada interfaz real (bypassea VPN / Radmin / métrica)
+        if last_announce.elapsed() >= Duration::from_secs(4) {
+            last_announce = Instant::now();
+            for (lan_ip, sock, inst_fqdn, host_fqdn, _) in &sockets {
+                let pkt = build_mdns_response(*lan_ip, zc_port, inst_fqdn, host_fqdn, 120);
+                let _ = sock.send_to(&pkt, mcast_dest);
+            }
+        }
+
+        // 5. Responder consultas mDNS entrantes en cada interfaz real
+        if sockets.is_empty() {
+            thread::sleep(Duration::from_millis(350));
+            continue;
+        }
+        for (lan_ip, sock, inst_fqdn, host_fqdn, raw_dev_fqdn) in &sockets {
+            if stop_flag.lock().map(|v| *v).unwrap_or(true) || logged_in.load(Ordering::Relaxed) {
+                break;
+            }
+            match sock.recv_from(&mut buf) {
+                Ok((n, src)) => {
+                    let questions = parse_dns_questions(&buf[..n]);
+                    let inst_cmp = inst_fqdn.trim_end_matches('.');
+                    let host_cmp = host_fqdn.trim_end_matches('.');
+                    let mut should_reply = false;
+                    let mut want_unicast = false;
+                    for (qname, qtype, unicast) in questions {
+                        let name_match = qname == "_spotify-connect._tcp.local"
+                            || qname == inst_cmp
+                            || qname == host_cmp
+                            || qname == raw_dev_fqdn.as_str();
+                        let type_match = matches!(qtype, 12 | 33 | 16 | 1 | 255);
+                        if name_match && type_match {
+                            should_reply = true;
+                            if unicast {
+                                want_unicast = true;
+                            }
+                        }
+                    }
+                    if should_reply {
+                        let pkt = build_mdns_response(*lan_ip, zc_port, inst_fqdn, host_fqdn, 120);
+                        let _ = sock.send_to(&pkt, mcast_dest);
+                        if want_unicast {
+                            let _ = sock.send_to(&pkt, src);
+                        }
+                    }
+                }
+                Err(_) => {}
+            }
+        }
+    }
+
+    // Enviar goodbye (TTL=0) al vincularse o cerrar para limpiar el alias temporal
+    if let Some((zc_port, _)) = zc_info {
+        for (lan_ip, sock, inst_fqdn, host_fqdn, _) in &sockets {
+            let pkt = build_mdns_response(*lan_ip, zc_port, inst_fqdn, host_fqdn, 0);
+            let _ = sock.send_to(&pkt, mcast_dest);
+        }
+    }
+
+    if logged_in.load(Ordering::Relaxed) && !stop_flag.lock().map(|v| *v).unwrap_or(true) {
+        logger.log("Spotify vinculado correctamente; puente mDNS LAN detenido.");
+        if let Ok(mut s) = ui.lock() {
+            s.spotify = SpotifyState::Connected;
+            s.firewall_needed = false;
+            s.net_status = None;
+            if s.notice
+                .as_deref()
+                .map(|n| n.contains("Firewall"))
+                .unwrap_or(false)
+            {
+                s.notice = None;
+            }
+            s.push_event("✓ Spotify vinculado".to_string());
+            render_dashboard(&s, ansi_enabled);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+#[allow(clippy::too_many_arguments)]
+fn run_login_and_mdns_helper(
+    _soloist_pid: u32,
+    _exe_dir: PathBuf,
+    _soloist_bin: PathBuf,
+    _data_dir: PathBuf,
+    _ui: Arc<Mutex<DashboardState>>,
+    _logger: AppLogger,
+    _stop_flag: Arc<Mutex<bool>>,
+    _logged_in: Arc<AtomicBool>,
+    _reannounce: Arc<AtomicBool>,
+    _ansi_enabled: bool,
+) {
+}
+
+#[cfg(windows)]
+struct JobObjectGuard(usize);
+
+#[cfg(windows)]
+impl Drop for JobObjectGuard {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            #[link(name = "kernel32")]
+            extern "system" {
+                fn CloseHandle(h_object: *mut std::ffi::c_void) -> i32;
+            }
+            unsafe {
+                let _ = CloseHandle(self.0 as *mut std::ffi::c_void);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn attach_kill_on_close_job(child: &Child, logger: &AppLogger) -> Option<JobObjectGuard> {
+    use std::ffi::c_void;
+    use std::os::windows::io::AsRawHandle;
+
+    const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+    const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: i32 = 9;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct IoCounters {
+        read_operation_count: u64,
+        write_operation_count: u64,
+        other_operation_count: u64,
+        read_transfer_count: u64,
+        write_transfer_count: u64,
+        other_transfer_count: u64,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct JobObjectBasicLimitInformation {
+        per_process_user_time_limit: i64,
+        per_job_user_time_limit: i64,
+        limit_flags: u32,
+        minimum_working_set_size: usize,
+        maximum_working_set_size: usize,
+        active_process_limit: u32,
+        affinity: usize,
+        priority_class: u32,
+        scheduling_class: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct JobObjectExtendedLimitInformation {
+        basic_limit_information: JobObjectBasicLimitInformation,
+        io_info: IoCounters,
+        process_memory_limit: usize,
+        job_memory_limit: usize,
+        peak_process_memory_used: usize,
+        peak_job_memory_used: usize,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateJobObjectW(lp_job_attributes: *mut c_void, lp_name: *const u16) -> *mut c_void;
+        fn SetInformationJobObject(
+            h_job: *mut c_void,
+            job_object_info_class: i32,
+            lp_job_object_info: *const c_void,
+            cb_job_object_info_length: u32,
+        ) -> i32;
+        fn AssignProcessToJobObject(h_job: *mut c_void, h_process: *mut c_void) -> i32;
+        fn CloseHandle(h_object: *mut c_void) -> i32;
+    }
+
+    unsafe {
+        let job = CreateJobObjectW(std::ptr::null_mut(), std::ptr::null());
+        if job.is_null() {
+            return None;
+        }
+        let mut info = JobObjectExtendedLimitInformation::default();
+        info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        let ok_set = SetInformationJobObject(
+            job,
+            JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+            (&info as *const JobObjectExtendedLimitInformation) as *const c_void,
+            std::mem::size_of::<JobObjectExtendedLimitInformation>() as u32,
+        );
+        if ok_set == 0 {
+            let _ = CloseHandle(job);
+            logger.log("Aviso: no se pudo configurar Job Object kill-on-close.");
+            return None;
+        }
+        let proc_handle = child.as_raw_handle() as *mut c_void;
+        let ok_assign = AssignProcessToJobObject(job, proc_handle);
+        if ok_assign == 0 {
+            let _ = CloseHandle(job);
+            logger.log("Aviso: no se pudo asignar soloist.exe al Job Object.");
+            return None;
+        }
+        Some(JobObjectGuard(job as usize))
+    }
+}
+
+#[cfg(not(windows))]
+struct JobObjectGuard;
+
+#[cfg(not(windows))]
+fn attach_kill_on_close_job(_child: &Child, _logger: &AppLogger) -> Option<JobObjectGuard> {
+    None
 }
