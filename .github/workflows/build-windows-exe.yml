@@ -50,15 +50,20 @@ jobs:
           @"
           CornetaSpotify - Tu corneta real en la app de Spotify (CornetaJBL)
           ==================================================================
-          1. Extrae TODO este .zip en una carpeta.
-          2. En Minecraft (mirando tu JBL Fija o llevando tu Bluetooth), usa:
-             /corneta spotify token
-             y haz CLIC en el token para copiarlo.
-          3. Abre CornetaSpotify.exe:
-             - Primera vez: detecta tu token solo, te pregunta el nombre en Spotify
-               y abre tu navegador para iniciar sesion en Spotify Premium.
-             - Proximos dias: solo abre CornetaSpotify.exe y listo!
-          (Para cambiar de cuenta o token, borra config.json y la carpeta cache.)
+          RECOMENDADO (funciona en TODAS las cuentas, nuevas o viejas, Free o Premium):
+          1. Descarga 'soloist.exe' oficial de Spotify (no podemos incluirlo por licencia):
+             https://soloist-builds.spotifycdn.com/soloist_release_windows_x86_64.zip
+             y extrae soloist.exe en ESTA MISMA carpeta.
+          2. Genera tu API Key gratis (Spotify Soloist API Key) en:
+             https://developer.spotify.com/
+          3. En Minecraft (mirando tu JBL o llevando tu Bluetooth), usa:
+             /corneta spotify token   (clic para copiarlo).
+          4. Abre CornetaSpotify.exe:
+             - Detecta soloist.exe y tu token automaticamente.
+             - Pegas tu API Key 1 sola vez y queda listo para siempre.
+             - En Windows, silencia solo 'soloist.exe' en el Mezclador de volumen
+               (1 vez) para oir la musica solo en 3D dentro de Minecraft.
+          (Para resetear todo, ejecuta CornetaSpotify.exe --reset)
           "@ | Set-Content -Path dist/LEEME_PRIMERO.txt -Encoding UTF8
           Compress-Archive -Path dist/* -DestinationPath CornetaSpotify-Windows.zip -Force
 
