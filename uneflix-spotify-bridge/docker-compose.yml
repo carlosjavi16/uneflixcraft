@@ -1,0 +1,9 @@
+services:
+  bridge:
+    build: .
+    restart: unless-stopped
+    network_mode: host
+    env_file:
+      - .env
+    volumes:
+      - /tmp/corneta.fifo:/tmp/corneta.fifo

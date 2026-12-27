@@ -1,0 +1,75 @@
+name: Build CornetaSpotify Windows (.exe)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, master ]
+    tags: [ 'v*' ]
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Descargar este repositorio
+        uses: actions/checkout@v4
+
+      - name: Instalar Rust estable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Clonar librespot oficial
+        shell: pwsh
+        run: |
+          if (-not (Test-Path librespot-src)) {
+            git clone --depth 1 https://github.com/librespot-org/librespot.git librespot-src
+          }
+
+      - name: Cache de Cargo (compilaciones rápidas)
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            corneta-spotify-app -> target
+            librespot-src -> target
+
+      - name: Compilar CornetaSpotify.exe
+        working-directory: corneta-spotify-app
+        run: cargo build --release
+
+      - name: Compilar librespot.exe (sin WSL, backend null + OAuth)
+        working-directory: librespot-src
+        run: cargo build --release --no-default-features --features "native-tls"
+
+      - name: Empaquetar CornetaSpotify-Windows.zip
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item corneta-spotify-app/target/release/CornetaSpotify.exe dist/
+          Copy-Item librespot-src/target/release/librespot.exe dist/
+          @"
+          CornetaSpotify - Bocinas reales de Spotify para CornetaJBL
+          ==========================================================
+          1. Extrae TODO este .zip en una carpeta.
+          2. En Minecraft (mirando tu JBL Fija o llevando tu Bluetooth), usa:
+             /corneta spotify token
+             y haz CLIC en el token para copiarlo.
+          3. Abre CornetaSpotify.exe:
+             - La primera vez detecta tu token del portapapeles, te pide tu nombre
+               de corneta y abre tu navegador para iniciar sesion en Spotify Premium.
+             - Los proximos dias, solo abre CornetaSpotify.exe y pulsa Enter.
+             - Para agregar hasta 6 amigos, pulsa M al abrir.
+          "@ | Set-Content -Path dist/LEEME_PRIMERO.txt -Encoding UTF8
+          Compress-Archive -Path dist/* -DestinationPath CornetaSpotify-Windows.zip -Force
+
+      - name: Subir artifact descargable
+        uses: actions/upload-artifact@v4
+        with:
+          name: CornetaSpotify-Windows
+          path: CornetaSpotify-Windows.zip
+
+      - name: Publicar GitHub Release (si subiste un tag v*)
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: CornetaSpotify-Windows.zip

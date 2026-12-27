@@ -1,0 +1,19 @@
+# Build / Gradle / Java
+.gradle/
+build/
+target/
+corneta-spotify-app/target/
+librespot-src/
+dist/
+*.zip
+*.log
+
+# Python cache
+__pycache__/
+*.pyc
+
+# Secretos locales (contiene tu oauth-refresh-token personal de YouTube)
+config.yml
+.env
+config.json
+cache/

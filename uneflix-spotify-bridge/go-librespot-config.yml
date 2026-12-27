@@ -1,0 +1,24 @@
+log_level: info
+device_name: "Corneta Uneflix"
+device_type: "speaker"
+bitrate: 96
+zeroconf_enabled: false
+
+# Salida por pipe sin tarjeta de sonido (bridge.py la drena automáticamente)
+audio_backend: pipe
+audio_output_pipe: /tmp/corneta.fifo
+
+volume_ctrl: cubic
+initial_volume: 50
+
+# Con "device_auth" solo muestra un código corto para entrar en https://www.spotify.com/pair
+# (ideal para VPS y WSL2 porque no necesita túneles SSH ni puertos locales).
+credentials:
+  type: device_auth
+
+# API REST + WebSocket (/events) para que bridge.py reenvíe play, pausa y volumen a Minecraft
+server:
+  enabled: true
+  address: 127.0.0.1
+  port: 3678
+  allow_origin: ""

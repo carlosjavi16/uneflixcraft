@@ -1,0 +1,38 @@
+name: CornetaJBL
+version: '${version}'
+main: com.uneflixcraft.cornetajbl.CornetaJblPlugin
+api-version: '1.21'
+authors: [CarlosBelmonte]
+description: Cornetica Bluetooth portátil, Corneta JBL Fija, discos quemables (YouTube/SoundCloud/Spotify) y Spotify por jugador en 3D vía Simple Voice Chat.
+softdepend: [voicechat]
+
+commands:
+  corneta:
+    description: Comando único de CornetaJBL
+    usage: /corneta <quemar|recetas|menu|volumen|parar|spotify|admin>
+
+permissions:
+  cornetajbl.use:
+    description: Acceso base para craftear y usar Cornetica Bluetooth y Corneta JBL Fija
+    default: true
+  cornetajbl.quemar:
+    description: Permite usar /corneta quemar <enlace o nombre>
+    default: true
+  cornetajbl.recetas:
+    description: Permite usar /corneta recetas
+    default: true
+  cornetajbl.menu:
+    description: Permite usar /corneta menu
+    default: true
+  cornetajbl.volumen:
+    description: Permite usar /corneta volumen <0-100>
+    default: true
+  cornetajbl.parar:
+    description: Permite usar /corneta parar
+    default: true
+  cornetajbl.spotify:
+    description: Permite usar /corneta spotify <estado|vincular|desvincular|nombre|token|conectar|codigo|listo|espejo|desconectar>
+    default: true
+  cornetajbl.admin:
+    description: Permite usar /corneta admin <dar|reload|oauth> y administrar cornetas ajenas
+    default: op
