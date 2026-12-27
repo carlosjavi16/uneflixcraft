@@ -15,23 +15,8 @@ const DEFAULT_SERVER_URL: &str = "http://135.148.171.88:10445";
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct AppConfig {
     server_url: String,
-    friends: Vec<FriendConfig>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct FriendConfig {
-    id: u8,
     name: String,
     token: String,
-}
-
-impl Default for AppConfig {
-    fn default() -> Self {
-        Self {
-            server_url: DEFAULT_SERVER_URL.to_string(),
-            friends: Vec::new(),
-        }
-    }
 }
 
 enum TokenCheck {
@@ -47,7 +32,8 @@ fn main() {
         return;
     }
 
-    run_app();
+    let force_reset = args.iter().any(|a| a == "--reset");
+    run_app(force_reset);
 }
 
 // --- MODO EVENTO (llamado automaticamente por librespot.exe --onevent) ---
@@ -69,8 +55,7 @@ fn run_event_sender() {
             let title = env::var("NAME").unwrap_or_default();
             let artists = env::var("ARTISTS").unwrap_or_default();
 
-            let sp_url = extract_spotify_track_url(&track_id, &uri);
-            if let Some(url) = sp_url {
+            if let Some(url) = extract_spotify_track_url(&track_id, &uri) {
                 json!({ "action": "play", "spotify_url": url })
             } else if !title.trim().is_empty() {
                 let first_artist = artists.lines().next().unwrap_or("").trim().to_string();
@@ -132,162 +117,74 @@ fn extract_spotify_track_url(track_id: &str, uri: &str) -> Option<String> {
     None
 }
 
-// --- MODO APP PRINCIPAL (doble clic en CornetaSpotify.exe) ---
-fn run_app() {
+// --- MODO APP PRINCIPAL (1 corneta por PC, abrir y listo) ---
+fn run_app(force_reset: bool) {
     let exe_dir = env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(|d| d.to_path_buf()))
         .unwrap_or_else(|| PathBuf::from("."));
 
     println!("================================================================");
-    println!("  CornetaSpotify - Bocinas reales de Spotify para CornetaJBL");
+    println!("  CornetaSpotify - Tu corneta real en la app de Spotify");
     println!("================================================================");
     println!();
 
     let librespot_bin = exe_dir.join("librespot.exe");
     if !librespot_bin.exists() {
         println!("[ERROR] Falta 'librespot.exe' en la misma carpeta que CornetaSpotify.exe.");
-        println!("        Asegurate de extraer TODO el .zip antes de abrirlo.");
+        println!("        Extrae TODO el .zip antes de abrirlo.");
         pause_exit();
         return;
     }
 
     let cfg_path = exe_dir.join("config.json");
-    let mut cfg = load_config(&cfg_path);
+    let cache_dir = exe_dir.join("cache");
 
-    // Si es la primera vez (sin amigos), lanzar asistente rapido directo
-    if cfg.friends.is_empty() {
-        println!("  Primera vez! Vamos a conectar tu corneta en menos de 1 minuto.");
-        if quick_add_friend(&exe_dir, &librespot_bin, &mut cfg) {
-            save_config(&cfg_path, &cfg);
-            while cfg.friends.len() < 6 {
-                let ans = prompt("  Quieres agregar otro amigo ahora? (s/N): ");
-                if is_yes(&ans) {
-                    if quick_add_friend(&exe_dir, &librespot_bin, &mut cfg) {
-                        save_config(&cfg_path, &cfg);
-                    }
-                } else {
-                    break;
-                }
+    if force_reset {
+        let _ = fs::remove_file(&cfg_path);
+        let _ = fs::remove_dir_all(&cache_dir);
+    }
+
+    let mut cfg = match load_config(&cfg_path) {
+        Some(c) => c,
+        None => match setup_wizard(&cfg_path) {
+            Some(c) => c,
+            None => {
+                pause_exit();
+                return;
             }
-            start_all_speakers(&exe_dir, &librespot_bin, &cfg);
-            pause_exit();
-            return;
-        }
-    } else {
-        println!(
-            "  Listo! {} corneta(s) guardada(s).",
-            cfg.friends.len()
-        );
-        println!("  [Enter] Encender todas ahora   |   [M] Menu (agregar/editar amigos)");
-        let choice = prompt("  Elige (Enter = encender): ");
-        if choice.is_empty() {
-            start_all_speakers(&exe_dir, &librespot_bin, &cfg);
+        },
+    };
+
+    // Si aun no hay sesion de Spotify guardada, hacer login una sola vez
+    if !has_credentials(&cache_dir) {
+        if !link_spotify_oauth(&exe_dir, &librespot_bin, &cache_dir, &cfg) {
             pause_exit();
             return;
         }
     }
 
-    // Menu de administracion
-    loop {
-        println!();
-        println!("----------------------------------------------------------------");
-        println!("  Servidor Minecraft: {}", cfg.server_url);
-        if cfg.friends.is_empty() {
-            println!("  (Sin cornetas guardadas todavia)");
-        } else {
-            for f in &cfg.friends {
-                let linked = is_friend_cached(&exe_dir, f.id);
-                println!(
-                    "  [{}] {:<24} | {}",
-                    f.id,
-                    f.name,
-                    if linked {
-                        "Spotify OK"
-                    } else {
-                        "Falta iniciar sesion"
-                    }
-                );
-            }
-        }
-        println!("----------------------------------------------------------------");
-        println!("  1) Encender TODAS las cornetas");
-        println!("  2) Agregar / actualizar amigo (1-6)");
-        println!("  3) Re-vincular sesion Spotify de un amigo");
-        println!("  4) Borrar un amigo");
-        println!("  5) Cambiar URL de MCServerHost");
-        println!("  0) Salir");
-        println!();
-
-        let opt = prompt("Elige una opcion: ");
-        match opt.as_str() {
-            "1" => {
-                start_all_speakers(&exe_dir, &librespot_bin, &cfg);
-            }
-            "2" => {
-                if quick_add_friend(&exe_dir, &librespot_bin, &mut cfg) {
-                    save_config(&cfg_path, &cfg);
-                }
-            }
-            "3" => {
-                let raw_id = prompt("Numero del amigo (1-6): ");
-                if let Ok(id) = raw_id.parse::<u8>() {
-                    if let Some(friend) = cfg.friends.iter().find(|f| f.id == id).cloned() {
-                        let cache_dir = friend_cache_dir(&exe_dir, id);
-                        let _ = fs::remove_file(cache_dir.join("credentials.json"));
-                        link_spotify_oauth(&exe_dir, &librespot_bin, &cfg.server_url, &friend);
-                    } else {
-                        println!("[AVISO] No existe ningun amigo con numero {}.", id);
-                    }
-                }
-            }
-            "4" => {
-                let raw_id = prompt("Numero del amigo a borrar (1-6): ");
-                if let Ok(id) = raw_id.parse::<u8>() {
-                    let before = cfg.friends.len();
-                    cfg.friends.retain(|f| f.id != id);
-                    if cfg.friends.len() < before {
-                        let _ = fs::remove_dir_all(friend_cache_dir(&exe_dir, id));
-                        save_config(&cfg_path, &cfg);
-                        println!("[OK] Amigo {} eliminado.", id);
-                    } else {
-                        println!("[AVISO] No existe ningun amigo con numero {}.", id);
-                    }
-                }
-            }
-            "5" => {
-                println!("URL actual: {}", cfg.server_url);
-                let next = prompt("Nueva URL (Enter para cancelar): ");
-                let cleaned = next.trim().trim_end_matches('/').to_string();
-                if !cleaned.is_empty() {
-                    cfg.server_url = cleaned;
-                    save_config(&cfg_path, &cfg);
-                    println!("[OK] URL actualizada.");
-                }
-            }
-            "0" => break,
-            _ => println!("[AVISO] Opcion no valida."),
-        }
-    }
+    // Encender directamente la corneta
+    run_speaker(&exe_dir, &librespot_bin, &mut cfg);
+    pause_exit();
 }
 
-fn quick_add_friend(exe_dir: &Path, librespot_bin: &Path, cfg: &mut AppConfig) -> bool {
-    println!();
-    println!("=== Agregar corneta de Spotify ===");
-
+fn setup_wizard(cfg_path: &Path) -> Option<AppConfig> {
+    let server_url = DEFAULT_SERVER_URL.to_string();
     let mut token = String::new();
     let mut detected_name = String::new();
 
+    println!("  Configuracion inicial (solo se hace 1 vez):");
     if let Some(clip) = read_windows_clipboard() {
         if looks_like_token(&clip) {
-            println!("  [AUTO] Detecte un token en tu portapapeles!");
-            match check_token(&cfg.server_url, &clip) {
+            println!("  [AUTO] Detecte tu token en el portapapeles!");
+            match check_token(&server_url, &clip) {
                 TokenCheck::Ok { device, linked } => {
                     println!("  [OK] Corneta en Minecraft: \"{}\"", device);
                     if !linked {
-                        println!("  [AVISO] Recuerda ejecutar /corneta spotify token mirando tu JBL Fija o llevando tu Bluetooth.");
+                        println!("  [AVISO] Recuerda hacer /corneta spotify token mirando tu JBL o llevando tu Bluetooth.");
                     }
-                    let ans = prompt("  Usar este token? (Enter = SI, n = otro): ");
+                    let ans = prompt("  Usar este token? (Enter = SI, n = escribir otro): ");
                     if !is_no(&ans) {
                         token = clip;
                         detected_name = device;
@@ -311,7 +208,7 @@ fn quick_add_friend(exe_dir: &Path, librespot_bin: &Path, cfg: &mut AppConfig) -
         println!("  En Minecraft (mirando tu JBL Fija o llevando tu Bluetooth) escribe:");
         println!("    /corneta spotify token   (clic para copiarlo)");
         println!();
-        let entered = prompt("  Pega el TOKEN (o copialo y pulsa Enter): ");
+        let entered = prompt("  Pega tu TOKEN (o copialo en el juego y pulsa Enter): ");
         if entered.is_empty() {
             if let Some(clip) = read_windows_clipboard() {
                 if looks_like_token(&clip) {
@@ -325,42 +222,30 @@ fn quick_add_friend(exe_dir: &Path, librespot_bin: &Path, cfg: &mut AppConfig) -
 
         if token.is_empty() {
             println!("[AVISO] No se ingreso ningun token.");
-            return false;
+            return None;
         }
 
-        match check_token(&cfg.server_url, &token) {
+        match check_token(&server_url, &token) {
             TokenCheck::Ok { device, linked } => {
                 detected_name = device;
                 if !linked {
-                    println!("  [AVISO] Aun no vinculaste una corneta en Minecraft. Haz /corneta spotify vincular.");
+                    println!("  [AVISO] Aun no tienes una corneta vinculada en Minecraft. Usa /corneta spotify vincular.");
                 }
             }
             TokenCheck::Invalid => {
-                println!("[ERROR] Ese token no es valido en {}.", cfg.server_url);
-                return false;
+                println!("[ERROR] Ese token no es valido en {}.", server_url);
+                return None;
             }
             TokenCheck::Offline => {
-                println!("[AVISO] No pude validar el token ahorita (MCServerHost no respondio), lo guardare igual.");
+                println!("[AVISO] MCServerHost no respondio ahorita, lo guardare igual.");
             }
         }
     }
 
-    let id = if let Some(existing) = cfg.friends.iter().find(|f| f.token == token) {
-        existing.id
-    } else {
-        match (1u8..=6u8).find(|candidate| !cfg.friends.iter().any(|f| f.id == *candidate)) {
-            Some(free_id) => free_id,
-            None => {
-                println!("[AVISO] Ya tienes los 6 amigos llenos. Borra uno primero.");
-                return false;
-            }
-        }
-    };
-
     let default_name = if !detected_name.is_empty() {
         detected_name
     } else {
-        format!("Corneta Amigo {}", id)
+        "Mi Corneta Uneflix".to_string()
     };
     let name_prompt = format!("  Nombre en Spotify [Enter = \"{}\"]: ", default_name);
     let entered_name = prompt(&name_prompt);
@@ -370,32 +255,31 @@ fn quick_add_friend(exe_dir: &Path, librespot_bin: &Path, cfg: &mut AppConfig) -
         entered_name
     };
 
-    let friend = FriendConfig {
-        id,
+    let cfg = AppConfig {
+        server_url,
         name: final_name,
         token,
     };
-
-    cfg.friends.retain(|f| f.id != id);
-    cfg.friends.push(friend.clone());
-    cfg.friends.sort_by_key(|f| f.id);
-
-    link_spotify_oauth(exe_dir, librespot_bin, &cfg.server_url, &friend);
-    true
+    save_config(cfg_path, &cfg);
+    Some(cfg)
 }
 
-fn link_spotify_oauth(exe_dir: &Path, librespot_bin: &Path, server_url: &str, friend: &FriendConfig) -> bool {
-    let cache_dir = friend_cache_dir(exe_dir, friend.id);
-    let _ = fs::create_dir_all(&cache_dir);
-    let rel_cache = format!("cache/amigo{}", friend.id);
+fn link_spotify_oauth(
+    exe_dir: &Path,
+    librespot_bin: &Path,
+    cache_dir: &Path,
+    cfg: &AppConfig,
+) -> bool {
+    let _ = fs::create_dir_all(cache_dir);
+    let creds_file = cache_dir.join("credentials.json");
 
     println!();
     println!("================================================================");
-    println!("  Iniciando sesion Spotify Premium -> \"{}\"", friend.name);
-    println!("  (Se abrira tu navegador automaticamente; inicia sesion y acepta)");
+    println!("  Iniciando sesion en Spotify Premium -> \"{}\"", cfg.name);
+    println!("  (Se abrira tu navegador solo; inicia sesion y dale Aceptar)");
     println!("================================================================");
 
-    let mut child = match spawn_librespot(exe_dir, librespot_bin, server_url, friend, &rel_cache, true) {
+    let mut child = match spawn_librespot(exe_dir, librespot_bin, cfg, true) {
         Ok(c) => c,
         Err(e) => {
             println!("[ERROR] No se pudo iniciar librespot.exe: {}", e);
@@ -403,21 +287,21 @@ fn link_spotify_oauth(exe_dir: &Path, librespot_bin: &Path, server_url: &str, fr
         }
     };
 
+    // Durante el login, librespot imprime "Browse to: https://..." en STDOUT.
+    // Lo leemos como bytes con from_utf8_lossy para drenar sin riesgo aunque empiece audio.
     let opened_urls = Arc::new(Mutex::new(HashSet::<String>::new()));
-    let creds_file = cache_dir.join("credentials.json");
-
     if let Some(stdout) = child.stdout.take() {
         let opened = Arc::clone(&opened_urls);
-        thread::spawn(move || watch_oauth_stream(stdout, opened));
+        thread::spawn(move || watch_oauth_stream_lossy(stdout, opened, false));
     }
     if let Some(stderr) = child.stderr.take() {
         let opened = Arc::clone(&opened_urls);
-        thread::spawn(move || watch_oauth_stream(stderr, opened));
+        thread::spawn(move || watch_oauth_stream_lossy(stderr, opened, true));
     }
 
     let mut success = false;
     loop {
-        if creds_file.exists() && fs::metadata(&creds_file).map(|m| m.len() > 10).unwrap_or(false) {
+        if has_file_content(&creds_file) {
             success = true;
             thread::sleep(Duration::from_millis(800));
             break;
@@ -434,100 +318,68 @@ fn link_spotify_oauth(exe_dir: &Path, librespot_bin: &Path, server_url: &str, fr
 
     if success {
         println!();
-        println!("  [LISTO] Spotify conectado para \"{}\"!", friend.name);
+        println!("  [LISTO] Spotify conectado correctamente!");
     } else {
         println!();
-        println!("  [AVISO] No se completo el inicio de sesion para \"{}\".", friend.name);
+        println!("  [AVISO] No se completo el inicio de sesion en Spotify.");
     }
     success
 }
 
-fn start_all_speakers(exe_dir: &Path, librespot_bin: &Path, cfg: &AppConfig) {
-    if cfg.friends.is_empty() {
-        println!("[AVISO] No hay cornetas configuradas.");
-        return;
-    }
-
+fn run_speaker(exe_dir: &Path, librespot_bin: &Path, cfg: &mut AppConfig) {
     println!();
     let status_url = format!("{}/status", cfg.server_url.trim_end_matches('/'));
-    if ureq::get(&status_url).timeout(Duration::from_secs(5)).call().is_ok() {
+    if ureq::get(&status_url)
+        .timeout(Duration::from_secs(5))
+        .call()
+        .is_ok()
+    {
         println!("[OK] Conectado a MCServerHost ({}).", cfg.server_url);
     } else {
-        println!("[AVISO] MCServerHost no respondio en {} (revisa si el server esta prendido).", status_url);
+        println!(
+            "[AVISO] MCServerHost no respondio en {} (revisa si el server esta encendido).",
+            status_url
+        );
     }
 
-    let mut children: Vec<(String, Child)> = Vec::new();
-    for friend in &cfg.friends {
-        if !is_friend_cached(exe_dir, friend.id) {
-            println!("[SALTO] \"{}\" aun no ha iniciado sesion en Spotify (usa Menu -> 3).", friend.name);
-            continue;
+    let mut child = match spawn_librespot(exe_dir, librespot_bin, cfg, false) {
+        Ok(c) => c,
+        Err(e) => {
+            println!("[ERROR] No pude encender librespot.exe: {}", e);
+            return;
         }
-        let rel_cache = format!("cache/amigo{}", friend.id);
-        match spawn_librespot(exe_dir, librespot_bin, &cfg.server_url, friend, &rel_cache, false) {
-            Ok(mut child) => {
-                let opened = Arc::new(Mutex::new(HashSet::<String>::new()));
-                let tag = friend.name.clone();
-                if let Some(stdout) = child.stdout.take() {
-                    let o = Arc::clone(&opened);
-                    let t = tag.clone();
-                    thread::spawn(move || watch_runtime_stream(stdout, o, t));
-                }
-                if let Some(stderr) = child.stderr.take() {
-                    let o = Arc::clone(&opened);
-                    let t = tag.clone();
-                    thread::spawn(move || watch_runtime_stream(stderr, o, t));
-                }
-                println!("[OK] Corneta encendida: \"{}\"", friend.name);
-                children.push((friend.name.clone(), child));
-            }
-            Err(e) => {
-                println!("[ERROR] No pude encender \"{}\": {}", friend.name, e);
-            }
-        }
+    };
+
+    // Drenar stdout en bruto (PCM de --backend pipe) para que librespot nunca se congele
+    if let Some(mut stdout) = child.stdout.take() {
+        thread::spawn(move || {
+            let _ = io::copy(&mut stdout, &mut io::sink());
+        });
     }
 
-    if children.is_empty() {
-        println!("[AVISO] No se encendio ninguna corneta.");
-        return;
+    if let Some(stderr) = child.stderr.take() {
+        thread::spawn(move || watch_runtime_stderr(stderr));
     }
 
     println!();
     println!("================================================================");
-    println!("  LISTO! {} corneta(s) activa(s) en Spotify.", children.len());
-    println!("  Abre Spotify -> Dispositivos -> elige tu corneta.");
-    println!("  Cierra esta ventana (o pulsa Ctrl+C) para apagarlas.");
+    println!("  LISTO! Tu corneta \"{}\" esta ACTIVA en Spotify.", cfg.name);
+    println!("  Abre Spotify -> Dispositivos -> elige \"{}\".", cfg.name);
+    println!("  No cierres esta ventana mientras juegas.");
+    println!("  (Para cambiar de cuenta/token, borra config.json y cache/)");
     println!("================================================================");
     println!();
 
-    loop {
-        thread::sleep(Duration::from_secs(3));
-        let mut alive = 0usize;
-        for (name, child) in &mut children {
-            match child.try_wait() {
-                Ok(None) => alive += 1,
-                Ok(Some(code)) => {
-                    println!("[ALERTA] \"{}\" se detuvo ({}).", name, code);
-                }
-                Err(_) => {}
-            }
-        }
-        if alive == 0 {
-            break;
-        }
-    }
-
-    for (_, child) in &mut children {
-        let _ = child.kill();
-        let _ = child.wait();
+    match child.wait() {
+        Ok(status) => println!("[INFO] Corneta detenida ({}).", status),
+        Err(e) => println!("[ERROR] Fallo esperando a librespot.exe: {}", e),
     }
 }
 
 fn spawn_librespot(
     exe_dir: &Path,
     librespot_bin: &Path,
-    server_url: &str,
-    friend: &FriendConfig,
-    rel_cache: &str,
+    cfg: &AppConfig,
     enable_oauth: bool,
 ) -> io::Result<Child> {
     let self_name = env::current_exe()
@@ -546,70 +398,84 @@ fn spawn_librespot(
     let mut cmd = Command::new(librespot_bin);
     cmd.current_dir(exe_dir).args([
         "--name",
-        &friend.name,
+        &cfg.name,
         "--device-type",
         "speaker",
         "--backend",
-        "null",
+        "pipe",
         "--bitrate",
         "96",
+        "--disable-audio-cache",
         "--disable-discovery",
-        "--cache",
-        rel_cache,
+        "--system-cache",
+        "cache",
         "--onevent",
         &onevent_cmd,
     ]);
+
     if enable_oauth {
-        // Sin --oauth-port 0: librespot usa su puerto local por defecto (5588)
-        // para atrapar automaticamente la redireccion de Spotify en el navegador.
         cmd.arg("--enable-oauth");
     }
 
     cmd.env("PATH", path_val)
         .env("CORNETA_MODE", "event")
-        .env("CORNETA_SERVER_URL", server_url.trim_end_matches('/'))
-        .env("CORNETA_TOKEN", &friend.token)
+        .env("CORNETA_SERVER_URL", cfg.server_url.trim_end_matches('/'))
+        .env("CORNETA_TOKEN", &cfg.token)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
 }
 
-fn watch_oauth_stream<R: io::Read>(stream: R, opened: Arc<Mutex<HashSet<String>>>) {
-    let reader = BufReader::new(stream);
-    for line in reader.lines().map_while(Result::ok) {
-        if let Some(url) = find_oauth_url(&line) {
-            let should_open = opened.lock().map(|mut s| s.insert(url.clone())).unwrap_or(false);
-            if should_open {
-                println!("  [OK] Abriendo Spotify en tu navegador...");
-                println!("       (Si no se abrio, entra a: {})", url);
-                open_url_in_browser(&url);
-            }
-        } else {
-            let low = line.to_lowercase();
-            if low.contains("authenticated")
-                || low.contains("error")
-                || low.contains("failed")
-                || low.contains("warn")
-                || low.contains("5588")
-                || low.contains("oauth")
-            {
-                println!("  {}", line);
+fn watch_oauth_stream_lossy<R: io::Read>(
+    stream: R,
+    opened: Arc<Mutex<HashSet<String>>>,
+    print_logs: bool,
+) {
+    let mut reader = BufReader::new(stream);
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        match reader.read_until(b'\n', &mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {
+                let line = String::from_utf8_lossy(&buf);
+                let trimmed = line.trim();
+                if let Some(url) = find_oauth_url(trimmed) {
+                    let should_open = opened
+                        .lock()
+                        .map(|mut s| s.insert(url.clone()))
+                        .unwrap_or(false);
+                    if should_open {
+                        println!("  [OK] Abriendo Spotify en tu navegador...");
+                        println!("       (Si no se abrio, entra a: {})", url);
+                        open_url_in_browser(&url);
+                    }
+                } else if print_logs {
+                    let low = trimmed.to_lowercase();
+                    if low.contains("authenticated")
+                        || low.contains("error")
+                        || low.contains("failed")
+                        || low.contains("warn")
+                        || low.contains("oauth")
+                        || low.contains("5588")
+                    {
+                        println!("  {}", trimmed);
+                    }
+                }
             }
         }
     }
 }
 
-fn watch_runtime_stream<R: io::Read>(stream: R, opened: Arc<Mutex<HashSet<String>>>, tag: String) {
+fn watch_runtime_stderr<R: io::Read>(stream: R) {
     let reader = BufReader::new(stream);
     for line in reader.lines().map_while(Result::ok) {
-        if let Some(url) = find_oauth_url(&line) {
-            let should_open = opened.lock().map(|mut s| s.insert(url.clone())).unwrap_or(false);
-            if should_open {
-                println!("[{}] Spotify pidio iniciar sesion de nuevo. Abriendo navegador...", tag);
-                open_url_in_browser(&url);
-            }
-        } else if line.contains("Loading <") || line.contains("Authenticated") || line.contains("ERROR") || line.contains("WARN") {
-            println!("[{}] {}", tag, line);
+        if line.contains("Loading <")
+            || line.contains("Authenticated")
+            || line.contains("ERROR")
+            || line.contains("WARN")
+        {
+            println!("{}", line);
         }
     }
 }
@@ -704,20 +570,21 @@ fn open_url_in_browser(url: &str) {
         .spawn();
 }
 
-fn friend_cache_dir(exe_dir: &Path, id: u8) -> PathBuf {
-    exe_dir.join("cache").join(format!("amigo{}", id))
+fn has_credentials(cache_dir: &Path) -> bool {
+    has_file_content(&cache_dir.join("credentials.json"))
 }
 
-fn is_friend_cached(exe_dir: &Path, id: u8) -> bool {
-    let p = friend_cache_dir(exe_dir, id).join("credentials.json");
+fn has_file_content(p: &Path) -> bool {
     p.exists() && fs::metadata(p).map(|m| m.len() > 10).unwrap_or(false)
 }
 
-fn load_config(path: &Path) -> AppConfig {
-    fs::read_to_string(path)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+fn load_config(path: &Path) -> Option<AppConfig> {
+    let text = fs::read_to_string(path).ok()?;
+    let cfg: AppConfig = serde_json::from_str(&text).ok()?;
+    if cfg.token.trim().is_empty() || cfg.name.trim().is_empty() {
+        return None;
+    }
+    Some(cfg)
 }
 
 fn save_config(path: &Path, cfg: &AppConfig) {
@@ -737,10 +604,6 @@ fn prompt(msg: &str) -> String {
 fn pause_exit() {
     println!();
     let _ = prompt("Pulsa Enter para salir...");
-}
-
-fn is_yes(s: &str) -> bool {
-    matches!(s.to_lowercase().as_str(), "s" | "si" | "y" | "yes")
 }
 
 fn is_no(s: &str) -> bool {

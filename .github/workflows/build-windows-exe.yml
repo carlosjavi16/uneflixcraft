@@ -48,17 +48,17 @@ jobs:
           Copy-Item corneta-spotify-app/target/release/CornetaSpotify.exe dist/
           Copy-Item librespot-src/target/release/librespot.exe dist/
           @"
-          CornetaSpotify - Bocinas reales de Spotify para CornetaJBL
-          ==========================================================
+          CornetaSpotify - Tu corneta real en la app de Spotify (CornetaJBL)
+          ==================================================================
           1. Extrae TODO este .zip en una carpeta.
           2. En Minecraft (mirando tu JBL Fija o llevando tu Bluetooth), usa:
              /corneta spotify token
              y haz CLIC en el token para copiarlo.
           3. Abre CornetaSpotify.exe:
-             - La primera vez detecta tu token del portapapeles, te pide tu nombre
-               de corneta y abre tu navegador para iniciar sesion en Spotify Premium.
-             - Los proximos dias, solo abre CornetaSpotify.exe y pulsa Enter.
-             - Para agregar hasta 6 amigos, pulsa M al abrir.
+             - Primera vez: detecta tu token solo, te pregunta el nombre en Spotify
+               y abre tu navegador para iniciar sesion en Spotify Premium.
+             - Proximos dias: solo abre CornetaSpotify.exe y listo!
+          (Para cambiar de cuenta o token, borra config.json y la carpeta cache.)
           "@ | Set-Content -Path dist/LEEME_PRIMERO.txt -Encoding UTF8
           Compress-Archive -Path dist/* -DestinationPath CornetaSpotify-Windows.zip -Force
 
