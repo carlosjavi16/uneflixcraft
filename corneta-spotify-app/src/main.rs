@@ -105,6 +105,8 @@ impl Theme {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct AppConfig {
+    #[serde(default)]
+    id: String,
     server_url: String,
     name: String,
     token: String,
@@ -118,6 +120,11 @@ struct AppConfig {
     soloist_content_length: u64,
     #[serde(default)]
     soloist_version: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct MultiConfigFile {
+    profiles: Vec<AppConfig>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -329,6 +336,7 @@ fn main() {
     let no_mute = args.iter().any(|a| a == "--no-mute");
     let no_live = args.iter().any(|a| a == "--no-live");
     let mut forced_engine: Option<String> = None;
+    let mut forced_profile: Option<String> = None;
     for i in 0..args.len() {
         if args[i] == "--pair" || args[i] == "--web" {
             forced_engine = Some("golibrespot".to_string());
@@ -343,9 +351,24 @@ fn main() {
                     });
                 }
             }
+        } else if args[i] == "--profile" {
+            if let Some(val) = args.get(i + 1) {
+                let trimmed = val.trim();
+                if !trimmed.is_empty() {
+                    forced_profile = Some(trimmed.to_string());
+                }
+            }
         }
     }
-    run_app(force_reset, force_update, verbose, no_mute, no_live, forced_engine);
+    run_app(
+        force_reset,
+        force_update,
+        verbose,
+        no_mute,
+        no_live,
+        forced_engine,
+        forced_profile,
+    );
 }
 
 fn post_event(
@@ -478,7 +501,7 @@ impl StdinHub {
     }
 }
 
-// --- MODO APP PRINCIPAL (1 corneta por PC) ---
+// --- MODO APP PRINCIPAL (soporta múltiples cornetas por PC en ventanas independientes) ---
 fn run_app(
     force_reset: bool,
     force_update: bool,
@@ -486,6 +509,7 @@ fn run_app(
     no_mute: bool,
     no_live: bool,
     forced_engine: Option<String>,
+    forced_profile: Option<String>,
 ) {
     let ansi_enabled = init_console_ui("CornetaSpotify • CornetaJBL");
     let theme = Theme::new(ansi_enabled);
@@ -520,57 +544,66 @@ fn run_app(
         return;
     }
 
-    // Evitar 2 instancias abiertas a la vez
-    let _instance_guard = match acquire_single_instance_guard() {
+    let bootstrap_logger = AppLogger::new(&exe_dir, verbose);
+    let cfg_path = exe_dir.join("config.json");
+    let cache_dir = exe_dir.join("cache");
+    let profiles_root = exe_dir.join("profiles");
+
+    cleanup_leftover_files(&exe_dir, &bootstrap_logger);
+    rescue_misplaced_soloist(&exe_dir, &bootstrap_logger);
+
+    if force_reset {
+        stop_local_engine_processes(&exe_dir, None, &bootstrap_logger);
+        let _ = fs::remove_file(&cfg_path);
+        let _ = fs::remove_dir_all(&cache_dir);
+        let _ = fs::remove_dir_all(exe_dir.join("soloist_data"));
+        let _ = fs::remove_dir_all(exe_dir.join("golibrespot_data"));
+        let _ = fs::remove_dir_all(&profiles_root);
+        bootstrap_logger.log("Configuración reiniciada con --reset.");
+    }
+
+    let soloist_bin = exe_dir.join("soloist.exe");
+    let golib_bin = exe_dir.join("go-librespot.exe");
+
+    // Elegir o crear corneta (1 sola => entra directo; 2+ => menú rápido; --profile => directo)
+    let mut cfg = match select_startup_profile(
+        &cfg_path,
+        forced_profile.as_deref(),
+        &theme,
+        &bootstrap_logger,
+        ansi_enabled,
+        &mut stdin_hub,
+    ) {
+        Some(c) => c,
+        None => {
+            pause_exit(&theme, &mut stdin_hub);
+            return;
+        }
+    };
+
+    // Evitar abrir LA MISMA corneta dos veces, pero permitir varias distintas en paralelo
+    let mut _instance_guard = match acquire_single_instance_guard(&cfg.id) {
         Some(g) => g,
         None => {
             print_header(
                 &theme,
                 ansi_enabled,
-                "CornetaSpotify ya está abierto",
-                "Revisa tu barra de tareas o las ventanas abiertas",
+                "Esa corneta ya está abierta",
+                &format!("'{}' ya tiene una ventana activa en esta PC", cfg.name),
             );
             println!(
                 "  {}",
-                theme.gray("Solo puede haber una ventana de CornetaSpotify abierta por PC.")
+                theme.gray("Si quieres usar otra corneta a la vez, abre de nuevo y elige otro perfil o [A].")
             );
             pause_exit(&theme, &mut stdin_hub);
             return;
         }
     };
 
-    let logger = AppLogger::new(&exe_dir, verbose);
-    let cfg_path = exe_dir.join("config.json");
-    let cache_dir = exe_dir.join("cache");
-    let soloist_data_dir = exe_dir.join("soloist_data");
-    let golib_data_dir = exe_dir.join("golibrespot_data");
-
-    cleanup_leftover_files(&exe_dir, &logger);
-    rescue_misplaced_soloist(&exe_dir, &logger);
-
-    if force_reset {
-        stop_local_engine_processes(&exe_dir, &logger);
-        let _ = fs::remove_file(&cfg_path);
-        let _ = fs::remove_dir_all(&cache_dir);
-        let _ = fs::remove_dir_all(&soloist_data_dir);
-        let _ = fs::remove_dir_all(&golib_data_dir);
-        logger.log("Configuración reiniciada con --reset.");
-    }
-
-    let soloist_bin = exe_dir.join("soloist.exe");
-    let golib_bin = exe_dir.join("go-librespot.exe");
-
-    // Paso 1: Configuración inicial de la corneta de Minecraft
-    let mut cfg = match load_config(&cfg_path) {
-        Some(c) => c,
-        None => match setup_wizard(&cfg_path, &theme, &logger, ansi_enabled, &mut stdin_hub) {
-            Some(c) => c,
-            None => {
-                pause_exit(&theme, &mut stdin_hub);
-                return;
-            }
-        },
-    };
+    let (mut soloist_data_dir, mut golib_data_dir, mut log_dir) = profile_dirs(&exe_dir, &cfg.id);
+    let _ = fs::create_dir_all(&log_dir);
+    let mut logger = AppLogger::new(&log_dir, verbose);
+    set_console_title(&format!("CornetaSpotify • {}", cfg.name));
 
     // Normalizar motor
     if let Some(eng) = forced_engine {
@@ -581,7 +614,7 @@ fn run_app(
         save_config(&cfg_path, &cfg);
     }
 
-    // Bucle principal de motores (permite cambiar en caliente entre soloist <-> go-librespot)
+    // Bucle principal de motores (permite cambiar en caliente entre soloist <-> go-librespot y cornetas)
     let mut golib_force_update = force_update;
     let mut golib_dll_retries: u32 = 0;
     let mut soloist_deps_logged = false;
@@ -590,7 +623,7 @@ fn run_app(
             let do_update = golib_force_update;
             golib_force_update = false;
             if do_update {
-                stop_local_engine_processes(&exe_dir, &logger);
+                stop_local_engine_processes(&exe_dir, None, &logger);
             }
             if !ensure_go_librespot_available(
                 &exe_dir,
@@ -612,7 +645,7 @@ fn run_app(
                 continue;
             }
 
-            stop_local_engine_processes(&exe_dir, &logger);
+            stop_local_engine_processes(&exe_dir, Some(&golib_data_dir), &logger);
             let outcome = run_go_librespot_speaker(
                 &exe_dir,
                 &golib_bin,
@@ -632,6 +665,35 @@ fn run_app(
                     save_config(&cfg_path, &cfg);
                     continue;
                 }
+                EngineExit::ManageProfiles => {
+                    if let Some(next_cfg) = manage_profiles_menu(
+                        &cfg_path,
+                        &cfg,
+                        &theme,
+                        &logger,
+                        ansi_enabled,
+                        &mut stdin_hub,
+                    ) {
+                        if next_cfg.id != cfg.id {
+                            if let Some(g) = acquire_single_instance_guard(&next_cfg.id) {
+                                _instance_guard = g;
+                                cfg = next_cfg;
+                                let (sdir, gdir, ldir) = profile_dirs(&exe_dir, &cfg.id);
+                                soloist_data_dir = sdir;
+                                golib_data_dir = gdir;
+                                log_dir = ldir;
+                                let _ = fs::create_dir_all(&log_dir);
+                                logger = AppLogger::new(&log_dir, verbose);
+                                set_console_title(&format!("CornetaSpotify • {}", cfg.name));
+                                golib_dll_retries = 0;
+                                soloist_deps_logged = false;
+                            } else {
+                                open_profile_in_new_window(&next_cfg.id);
+                            }
+                        }
+                    }
+                    continue;
+                }
                 EngineExit::TokenRevoked => {
                     if !prompt_relink_mc_token(&cfg_path, &mut cfg, &soloist_data_dir, &theme, &logger, ansi_enabled, &mut stdin_hub) {
                         break;
@@ -646,7 +708,7 @@ fn run_app(
                             "go-librespot reportó falta de DLL/dependencia; intentando reparar ({}/2, forzar={})...",
                             golib_dll_retries, force_redownload
                         ));
-                        stop_local_engine_processes(&exe_dir, &logger);
+                        stop_local_engine_processes(&exe_dir, Some(&golib_data_dir), &logger);
                         if ensure_go_librespot_dlls(
                             &exe_dir,
                             force_redownload,
@@ -751,9 +813,10 @@ fn run_app(
 
         let mut quick_crashes: u32 = 0;
         let mut switch_to: Option<String> = None;
+        let mut manage_profiles_requested = false;
         let mut exit_all = false;
         loop {
-            stop_local_engine_processes(&exe_dir, &logger);
+            stop_local_engine_processes(&exe_dir, Some(&soloist_data_dir), &logger);
             let outcome = run_soloist_speaker(
                 &exe_dir,
                 &soloist_bin,
@@ -772,6 +835,10 @@ fn run_app(
                 }
                 EngineExit::SwitchEngine(target) => {
                     switch_to = Some(target);
+                    break;
+                }
+                EngineExit::ManageProfiles => {
+                    manage_profiles_requested = true;
                     break;
                 }
                 EngineExit::TokenRevoked => {
@@ -891,6 +958,35 @@ fn run_app(
                 }
             }
         }
+        if manage_profiles_requested {
+            if let Some(next_cfg) = manage_profiles_menu(
+                &cfg_path,
+                &cfg,
+                &theme,
+                &logger,
+                ansi_enabled,
+                &mut stdin_hub,
+            ) {
+                if next_cfg.id != cfg.id {
+                    if let Some(g) = acquire_single_instance_guard(&next_cfg.id) {
+                        _instance_guard = g;
+                        cfg = next_cfg;
+                        let (sdir, gdir, ldir) = profile_dirs(&exe_dir, &cfg.id);
+                        soloist_data_dir = sdir;
+                        golib_data_dir = gdir;
+                        log_dir = ldir;
+                        let _ = fs::create_dir_all(&log_dir);
+                        logger = AppLogger::new(&log_dir, verbose);
+                        set_console_title(&format!("CornetaSpotify • {}", cfg.name));
+                        golib_dll_retries = 0;
+                        soloist_deps_logged = false;
+                    } else {
+                        open_profile_in_new_window(&next_cfg.id);
+                    }
+                }
+            }
+            continue;
+        }
         if let Some(target) = switch_to {
             cfg.engine = target;
             save_config(&cfg_path, &cfg);
@@ -968,7 +1064,10 @@ fn setup_wizard(
                             theme.yellow("  Nota: recuerda mirar tu JBL o llevar tu Bluetooth en el juego.")
                         );
                     }
+                    let existing_profiles = load_profiles(cfg_path);
+                    let id = next_profile_id(&device, &existing_profiles);
                     let cfg = AppConfig {
+                        id,
                         server_url,
                         name: device,
                         token: clip,
@@ -988,9 +1087,13 @@ fn setup_wizard(
                         "  {}",
                         theme.yellow("El servidor de Minecraft no respondió aún, guardaré este token.")
                     );
+                    let existing_profiles = load_profiles(cfg_path);
+                    let name = "Mi Corneta Uneflix".to_string();
+                    let id = next_profile_id(&name, &existing_profiles);
                     let cfg = AppConfig {
+                        id,
                         server_url,
-                        name: "Mi Corneta Uneflix".to_string(),
+                        name,
                         token: clip,
                         engine: String::new(),
                         soloist_key_configured: false,
@@ -1079,7 +1182,10 @@ fn setup_wizard(
                             theme.yellow("  Nota: recuerda usar /corneta spotify vincular en el juego.")
                         );
                     }
+                    let existing_profiles = load_profiles(cfg_path);
+                    let id = next_profile_id(&device, &existing_profiles);
                     let cfg = AppConfig {
+                        id,
                         server_url,
                         name: device,
                         token: tok,
@@ -1100,9 +1206,13 @@ fn setup_wizard(
                         theme.yellow("!"),
                         "El servidor de Minecraft no respondió ahora, guardaré tu token igual."
                     );
+                    let existing_profiles = load_profiles(cfg_path);
+                    let name = "Mi Corneta Uneflix".to_string();
+                    let id = next_profile_id(&name, &existing_profiles);
                     let cfg = AppConfig {
+                        id,
                         server_url,
-                        name: "Mi Corneta Uneflix".to_string(),
+                        name,
                         token: tok,
                         engine: String::new(),
                         soloist_key_configured: false,
@@ -1434,7 +1544,7 @@ fn auto_download_and_replace_soloist(
     println!();
 
     // Cerrar cualquier motor antiguo de esta misma carpeta antes de reemplazar el archivo
-    stop_local_engine_processes(exe_dir, logger);
+    stop_local_engine_processes(exe_dir, None, logger);
 
     let exe_dir_str = exe_dir.to_string_lossy().replace('\'', "''");
     let script = format!(
@@ -1683,7 +1793,7 @@ fn setup_soloist_api_key(
             bring_terminal_to_front();
             clear_current_line(ansi_enabled);
             println!("  {}", theme.cyan("Guardando y verificando tu clave de Spotify..."));
-            match run_soloist_setup_key(exe_dir, soloist_bin, &key, logger) {
+            match run_soloist_setup_key(exe_dir, soloist_bin, soloist_data_dir, &key, logger) {
                 Ok(()) => {
                     println!(
                         "  {} {}",
@@ -1724,6 +1834,7 @@ fn setup_soloist_api_key(
 fn run_soloist_setup_key(
     exe_dir: &Path,
     soloist_bin: &Path,
+    soloist_data_dir: &Path,
     api_key: &str,
     logger: &AppLogger,
 ) -> Result<(), String> {
@@ -1733,12 +1844,14 @@ fn run_soloist_setup_key(
     }
 
     for attempt in 0..2 {
-        // Evitar "cannot lock data directory" si quedó un soloist.exe colgado en esta carpeta
-        stop_local_engine_processes(exe_dir, logger);
+        // Evitar "cannot lock data directory" si quedó un soloist.exe colgado para este perfil
+        stop_local_engine_processes(exe_dir, Some(soloist_data_dir), logger);
 
         let mut cmd = Command::new(soloist_bin);
         cmd.current_dir(exe_dir)
-            .args(["setup-api-key", "--data-dir", "soloist_data"])
+            .arg("setup-api-key")
+            .arg("--data-dir")
+            .arg(soloist_data_dir)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -1816,6 +1929,7 @@ fn looks_like_lock_error(text: &str) -> bool {
 enum EngineExit {
     Normal,
     SwitchEngine(String),
+    ManageProfiles,
     MaybeInvalidKey,
     TokenRevoked,
     MissingBinary,
@@ -1885,9 +1999,9 @@ fn run_soloist_speaker(
 
     let mut cmd = Command::new(soloist_bin);
     cmd.current_dir(exe_dir)
+        .arg("--data-dir")
+        .arg(soloist_data_dir)
         .args([
-            "--data-dir",
-            "soloist_data",
             "--device-name",
             &cfg.name,
             "--integrator-name",
@@ -2078,6 +2192,7 @@ fn run_soloist_speaker(
     let rx = stdin_hub.receiver();
     let started = Instant::now();
     let mut switch_target: Option<String> = None;
+    let mut manage_profiles_flag = false;
     let exit_status = loop {
         while let Ok(line) = rx.try_recv() {
             let cmd_txt = line.trim().to_ascii_lowercase();
@@ -2122,6 +2237,12 @@ fn run_soloist_speaker(
                         }
                     }
                 }
+                "c" => {
+                    logger.log("Usuario abrió gestor de cornetas.");
+                    manage_profiles_flag = true;
+                    let _ = child.kill();
+                    break;
+                }
                 "r" => {
                     mdns_reannounce.store(true, Ordering::Relaxed);
                     if let Ok(mut s) = ui.lock() {
@@ -2131,6 +2252,13 @@ fn run_soloist_speaker(
                 }
                 _ => {}
             }
+        }
+        if manage_profiles_flag {
+            let _ = child.wait();
+            if let Ok(mut f) = stop_flag.lock() {
+                *f = true;
+            }
+            return EngineExit::ManageProfiles;
         }
         if switch_target.is_some() {
             let _ = child.wait();
@@ -3476,7 +3604,8 @@ fn run_go_librespot_speaker(
 
     let mut cmd = Command::new(golib_bin);
     cmd.current_dir(exe_dir)
-        .args(["--config_dir", "golibrespot_data"])
+        .arg("--config_dir")
+        .arg(data_dir)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -3583,6 +3712,7 @@ fn run_go_librespot_speaker(
     let rx = stdin_hub.receiver();
     let started = Instant::now();
     let mut switch_target: Option<String> = None;
+    let mut manage_profiles_flag = false;
     let exit_status = loop {
         while let Ok(line) = rx.try_recv() {
             match line.trim().to_ascii_lowercase().as_str() {
@@ -3608,8 +3738,21 @@ fn run_go_librespot_speaker(
                     let _ = child.kill();
                     break;
                 }
+                "c" => {
+                    logger.log("Usuario abrió gestor de cornetas.");
+                    manage_profiles_flag = true;
+                    let _ = child.kill();
+                    break;
+                }
                 _ => {}
             }
+        }
+        if manage_profiles_flag {
+            let _ = child.wait();
+            if let Ok(mut f) = stop_flag.lock() {
+                *f = true;
+            }
+            return EngineExit::ManageProfiles;
         }
         if let Some(target) = switch_target {
             let _ = child.wait();
@@ -4838,6 +4981,8 @@ fn render_dashboard(s: &DashboardState, ansi_enabled: bool) {
         };
         box_line(t, g_line, &t.gray(g_line));
     }
+    let c_line = "  [C + Enter] Cornetas (agregar / abrir otra)";
+    box_line(t, c_line, &t.gray(c_line));
     box_line(t, "", "");
     let foot = "Deja esta ventana abierta mientras juegas.";
     box_line(t, foot, &t.gray(foot));
@@ -4979,11 +5124,68 @@ fn has_file_content(p: &Path) -> bool {
     p.exists() && fs::metadata(p).map(|m| m.len() > 10).unwrap_or(false)
 }
 
-fn load_config(path: &Path) -> Option<AppConfig> {
-    let text = fs::read_to_string(path).ok()?;
-    let mut cfg: AppConfig = serde_json::from_str(&text).ok()?;
+fn sanitize_profile_slug(raw: &str) -> String {
+    let mut out = String::new();
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+        } else if (ch == '-' || ch == '_' || ch == ' ') && !out.ends_with('-') && !out.is_empty() {
+            out.push('-');
+        }
+        if out.len() >= 20 {
+            break;
+        }
+    }
+    let trimmed = out.trim_matches('-').to_string();
+    if trimmed.is_empty() {
+        "corneta".to_string()
+    } else {
+        trimmed
+    }
+}
+
+fn next_profile_id(name: &str, existing: &[AppConfig]) -> String {
+    if existing.is_empty() {
+        return "default".to_string();
+    }
+    let base = sanitize_profile_slug(name);
+    if !existing.iter().any(|p| p.id.eq_ignore_ascii_case(&base)) {
+        return base;
+    }
+    let mut n = 2usize;
+    loop {
+        let candidate = format!("{}-{}", base, n);
+        if !existing.iter().any(|p| p.id.eq_ignore_ascii_case(&candidate)) {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
+fn profile_dirs(exe_dir: &Path, profile_id: &str) -> (PathBuf, PathBuf, PathBuf) {
+    let clean = profile_id.trim();
+    if clean.is_empty() || clean.eq_ignore_ascii_case("default") {
+        (
+            exe_dir.join("soloist_data"),
+            exe_dir.join("golibrespot_data"),
+            exe_dir.to_path_buf(),
+        )
+    } else {
+        let base = exe_dir.join("profiles").join(sanitize_profile_slug(clean));
+        (base.join("soloist_data"), base.join("golibrespot_data"), base)
+    }
+}
+
+fn normalize_profile(mut cfg: AppConfig, idx: usize) -> Option<AppConfig> {
     if cfg.token.trim().is_empty() || cfg.name.trim().is_empty() {
         return None;
+    }
+    if cfg.id.trim().is_empty() {
+        cfg.id = if idx == 0 {
+            "default".to_string()
+        } else {
+            sanitize_profile_slug(&cfg.name)
+        };
     }
     if cfg.server_url.trim().is_empty()
         || (!cfg.server_url.starts_with("http://") && !cfg.server_url.starts_with("https://"))
@@ -4993,11 +5195,262 @@ fn load_config(path: &Path) -> Option<AppConfig> {
     Some(cfg)
 }
 
-fn save_config(path: &Path, cfg: &AppConfig) {
-    if let Ok(text) = serde_json::to_string_pretty(cfg) {
-        let _ = fs::write(path, text);
+fn load_profiles(path: &Path) -> Vec<AppConfig> {
+    let Ok(text) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    if let Ok(multi) = serde_json::from_str::<MultiConfigFile>(&text) {
+        return multi
+            .profiles
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, p)| normalize_profile(p, i))
+            .collect();
+    }
+    if let Ok(single) = serde_json::from_str::<AppConfig>(&text) {
+        return normalize_profile(single, 0).into_iter().collect();
+    }
+    Vec::new()
+}
+
+fn write_profiles_atomic(path: &Path, profiles: &[AppConfig]) {
+    let file_data = MultiConfigFile {
+        profiles: profiles.to_vec(),
+    };
+    if let Ok(text) = serde_json::to_string_pretty(&file_data) {
+        let tmp = path.with_extension("json.tmp");
+        if fs::write(&tmp, &text).is_ok() {
+            if fs::rename(&tmp, path).is_err() {
+                let _ = fs::write(path, &text);
+                let _ = fs::remove_file(&tmp);
+            }
+        }
     }
 }
+
+fn save_config(path: &Path, cfg: &AppConfig) {
+    let mut profiles = load_profiles(path);
+    let mut updated = cfg.clone();
+    if updated.id.trim().is_empty() {
+        updated.id = next_profile_id(&updated.name, &profiles);
+    }
+    if let Some(slot) = profiles.iter_mut().find(|p| p.id == updated.id) {
+        *slot = updated;
+    } else {
+        profiles.push(updated);
+    }
+    write_profiles_atomic(path, &profiles);
+}
+
+fn delete_profile(path: &Path, profile_id: &str) {
+    let mut profiles = load_profiles(path);
+    profiles.retain(|p| p.id != profile_id);
+    write_profiles_atomic(path, &profiles);
+}
+
+fn select_startup_profile(
+    cfg_path: &Path,
+    forced_profile: Option<&str>,
+    theme: &Theme,
+    logger: &AppLogger,
+    ansi_enabled: bool,
+    stdin_hub: &mut StdinHub,
+) -> Option<AppConfig> {
+    let mut profiles = load_profiles(cfg_path);
+    if let Some(target) = forced_profile {
+        if let Some(found) = profiles
+            .iter()
+            .find(|p| p.id.eq_ignore_ascii_case(target) || p.name.eq_ignore_ascii_case(target))
+        {
+            return Some(found.clone());
+        }
+        print_header(
+            theme,
+            ansi_enabled,
+            "No encontré esa corneta",
+            &format!("Perfil solicitado: {}", target),
+        );
+    }
+    if profiles.is_empty() {
+        return setup_wizard(cfg_path, theme, logger, ansi_enabled, stdin_hub);
+    }
+    if profiles.len() == 1 && forced_profile.is_none() {
+        return Some(profiles[0].clone());
+    }
+
+    loop {
+        print_header(
+            theme,
+            ansi_enabled,
+            "Tus Cornetas Guardadas",
+            "Puedes abrir varias cornetas a la vez en ventanas separadas",
+        );
+        for (idx, p) in profiles.iter().enumerate() {
+            let eng = if p.engine == "golibrespot" {
+                "Navegador / DJ X"
+            } else {
+                "Soloist"
+            };
+            println!(
+                "  {} {} {}",
+                theme.bold_green(&format!("[{}]", idx + 1)),
+                theme.bold_white(&p.name),
+                theme.gray(&format!("({}, id={})", eng, p.id))
+            );
+        }
+        println!();
+        println!("  {} Agregar otra corneta (nuevo token)", theme.cyan("[A]"));
+        println!("  {} Abrir TODAS en ventanas separadas", theme.cyan("[T]"));
+        println!("  {} Borrar una corneta guardada", theme.gray("[D]"));
+        println!();
+
+        let choice = prompt_with_hub(
+            stdin_hub,
+            &format!("  {} ", theme.bold_white("Elige una opción (Enter = 1):")),
+        );
+        let low = choice.trim().to_ascii_lowercase();
+        if low.is_empty() {
+            return profiles.into_iter().next();
+        }
+        if low == "a" {
+            if let Some(new_cfg) = setup_wizard(cfg_path, theme, logger, ansi_enabled, stdin_hub) {
+                return Some(new_cfg);
+            }
+            profiles = load_profiles(cfg_path);
+            continue;
+        }
+        if low == "t" {
+            for p in profiles.iter().skip(1) {
+                open_profile_in_new_window(&p.id);
+            }
+            return profiles.into_iter().next();
+        }
+        if low == "d" {
+            let num = prompt_with_hub(
+                stdin_hub,
+                &format!("  {} ", theme.yellow("Número de corneta a borrar:")),
+            );
+            if let Ok(n) = num.trim().parse::<usize>() {
+                if n >= 1 && n <= profiles.len() {
+                    let removed = profiles[n - 1].clone();
+                    delete_profile(cfg_path, &removed.id);
+                    profiles = load_profiles(cfg_path);
+                    if profiles.is_empty() {
+                        return setup_wizard(cfg_path, theme, logger, ansi_enabled, stdin_hub);
+                    }
+                }
+            }
+            continue;
+        }
+        if let Ok(n) = low.parse::<usize>() {
+            if n >= 1 && n <= profiles.len() {
+                return Some(profiles[n - 1].clone());
+            }
+        }
+    }
+}
+
+fn manage_profiles_menu(
+    cfg_path: &Path,
+    current: &AppConfig,
+    theme: &Theme,
+    logger: &AppLogger,
+    ansi_enabled: bool,
+    stdin_hub: &mut StdinHub,
+) -> Option<AppConfig> {
+    loop {
+        let profiles = load_profiles(cfg_path);
+        print_header(
+            theme,
+            ansi_enabled,
+            "Gestionar Cornetas",
+            &format!("Actual: {}", current.name),
+        );
+        for (idx, p) in profiles.iter().enumerate() {
+            let mark = if p.id == current.id { " ★" } else { "" };
+            println!(
+                "  {} {}{}",
+                theme.bold_green(&format!("[{}]", idx + 1)),
+                theme.bold_white(&p.name),
+                theme.green(mark)
+            );
+        }
+        println!();
+        println!("  {} Agregar nueva corneta (y abrir en esta ventana)", theme.cyan("[A]"));
+        println!("  {} Abrir otra corneta en ventana NUEVA (sonar a la vez)", theme.cyan("[V]"));
+        println!("  {} Volver a la corneta actual", theme.gray("[Enter]"));
+        println!();
+
+        let choice = prompt_with_hub(
+            stdin_hub,
+            &format!("  {} ", theme.bold_white("Opción:")),
+        );
+        let low = choice.trim().to_ascii_lowercase();
+        if low.is_empty() {
+            return None;
+        }
+        if low == "a" {
+            return setup_wizard(cfg_path, theme, logger, ansi_enabled, stdin_hub);
+        }
+        if low == "v" {
+            let num = prompt_with_hub(
+                stdin_hub,
+                &format!("  {} ", theme.bold_white("Número de corneta (Enter = nueva):")),
+            );
+            if num.trim().is_empty() {
+                if let Some(new_cfg) = setup_wizard(cfg_path, theme, logger, ansi_enabled, stdin_hub) {
+                    open_profile_in_new_window(&new_cfg.id);
+                }
+                return None;
+            }
+            if let Ok(n) = num.trim().parse::<usize>() {
+                if n >= 1 && n <= profiles.len() {
+                    let target = &profiles[n - 1];
+                    if target.id != current.id {
+                        open_profile_in_new_window(&target.id);
+                    }
+                    return None;
+                }
+            }
+            continue;
+        }
+        if let Ok(n) = low.parse::<usize>() {
+            if n >= 1 && n <= profiles.len() {
+                return Some(profiles[n - 1].clone());
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn open_profile_in_new_window(profile_id: &str) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+    if let Ok(exe) = env::current_exe() {
+        let _ = Command::new(exe)
+            .args(["--profile", profile_id])
+            .creation_flags(CREATE_NEW_CONSOLE)
+            .spawn();
+    }
+}
+
+#[cfg(not(windows))]
+fn open_profile_in_new_window(_profile_id: &str) {}
+
+#[cfg(windows)]
+fn set_console_title(title: &str) {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn SetConsoleTitleW(lp_console_title: *const u16) -> i32;
+    }
+    let wide: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        let _ = SetConsoleTitleW(wide.as_ptr());
+    }
+}
+
+#[cfg(not(windows))]
+fn set_console_title(_title: &str) {}
 
 fn prompt_with_hub(stdin_hub: &mut StdinHub, msg: &str) -> String {
     print!("{}", msg);
@@ -5329,24 +5782,34 @@ fn clear_readonly(path: &Path) -> io::Result<()> {
 }
 
 #[cfg(windows)]
-fn stop_local_engine_processes(exe_dir: &Path, logger: &AppLogger) {
+fn stop_local_engine_processes(exe_dir: &Path, data_dir_filter: Option<&Path>, logger: &AppLogger) {
     let target_soloist = exe_dir.join("soloist.exe").to_string_lossy().replace('\'', "''");
     let target_golib = exe_dir
         .join("go-librespot.exe")
         .to_string_lossy()
         .replace('\'', "''");
+    let filter_dir = data_dir_filter
+        .map(|p| p.to_string_lossy().replace('\'', "''"))
+        .unwrap_or_default();
     let script = format!(
         "$ErrorActionPreference = 'SilentlyContinue'\n\
          $targets = @('{soloist}', '{golib}')\n\
+         $filterDir = '{filter}'\n\
          $procs = Get-CimInstance Win32_Process -Filter \"Name='soloist.exe' OR Name='go-librespot.exe'\"\n\
          foreach ($p in $procs) {{\n\
            if ($p.ExecutablePath -and ($targets | Where-Object {{ $_ -ieq $p.ExecutablePath }})) {{\n\
+             if ($filterDir -ne '') {{\n\
+               if (-not $p.CommandLine -or $p.CommandLine.IndexOf($filterDir, [StringComparison]::OrdinalIgnoreCase) -lt 0) {{\n\
+                 continue\n\
+               }}\n\
+             }}\n\
              Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue\n\
              Write-Output ('KILLED:' + $p.Name + ':' + $p.ProcessId)\n\
            }}\n\
          }}",
         soloist = target_soloist,
-        golib = target_golib
+        golib = target_golib,
+        filter = filter_dir
     );
     let mut cmd = Command::new("powershell");
     cmd.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &script])
@@ -5369,7 +5832,7 @@ fn stop_local_engine_processes(exe_dir: &Path, logger: &AppLogger) {
 }
 
 #[cfg(not(windows))]
-fn stop_local_engine_processes(_exe_dir: &Path, _logger: &AppLogger) {}
+fn stop_local_engine_processes(_exe_dir: &Path, _data_dir_filter: Option<&Path>, _logger: &AppLogger) {}
 
 #[cfg(windows)]
 struct SingleInstanceGuard {
@@ -5392,7 +5855,7 @@ impl Drop for SingleInstanceGuard {
 }
 
 #[cfg(windows)]
-fn acquire_single_instance_guard() -> Option<SingleInstanceGuard> {
+fn acquire_single_instance_guard(profile_id: &str) -> Option<SingleInstanceGuard> {
     use std::ffi::c_void;
     const ERROR_ALREADY_EXISTS: u32 = 183;
 
@@ -5407,7 +5870,9 @@ fn acquire_single_instance_guard() -> Option<SingleInstanceGuard> {
         fn CloseHandle(h_object: *mut c_void) -> i32;
     }
 
-    let name: Vec<u16> = "Local\\CornetaSpotify_Instance"
+    let slug = sanitize_profile_slug(profile_id);
+    let mutex_name = format!("Local\\CornetaSpotify_{}", slug);
+    let name: Vec<u16> = mutex_name
         .encode_utf16()
         .chain(std::iter::once(0))
         .collect();
@@ -5430,7 +5895,7 @@ fn acquire_single_instance_guard() -> Option<SingleInstanceGuard> {
 struct SingleInstanceGuard;
 
 #[cfg(not(windows))]
-fn acquire_single_instance_guard() -> Option<SingleInstanceGuard> {
+fn acquire_single_instance_guard(_profile_id: &str) -> Option<SingleInstanceGuard> {
     Some(SingleInstanceGuard)
 }
 

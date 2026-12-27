@@ -7,6 +7,7 @@ import com.uneflixcraft.cornetajbl.audio.SpotifyMirrorService.PkceStartResult;
 import com.uneflixcraft.cornetajbl.audio.VolumeMath;
 import com.uneflixcraft.cornetajbl.manager.PlayerSpotifyManager.LinkMode;
 import com.uneflixcraft.cornetajbl.manager.PlayerSpotifyManager.PlayerLink;
+import com.uneflixcraft.cornetajbl.manager.PlayerSpotifyManager.SpeakerLink;
 import com.uneflixcraft.cornetajbl.model.BlockKey;
 import com.uneflixcraft.cornetajbl.model.FixedSpeakerData;
 import com.uneflixcraft.cornetajbl.util.TextUtil;
@@ -255,40 +256,54 @@ public class CornetaCommand implements CommandExecutor, TabCompleter {
             case "estado" -> {
                 PlayerLink link = mgr.get(player.getUniqueId());
                 String devName = link != null ? link.getDeviceName() : mgr.getDefaultNameFor(player.getUniqueId());
-                String linkedSummary = link != null ? link.getLinkedSummary() : "Ninguna";
+                List<SpeakerLink> speakers = link != null ? link.getSpeakers() : List.of();
+                String activeId = link != null ? link.getActiveSpeakerId() : "";
                 boolean hasSpeaker = link != null && link.hasSpeakerLinked();
                 boolean hasMirror = link != null && link.hasMirrorCredentials();
                 boolean mirrorOn = link != null && link.isMirrorEnabled();
                 boolean hasDefaultClient = !mirror.getServerDefaultClientId().isBlank();
-                PlaybackSession activeSession = null;
-                if (link != null && link.hasSpeakerLinked()) {
-                    activeSession = link.getMode() == LinkMode.FIXED
-                            ? plugin.getVoiceBridge().getFixedSession(link.getFixedKey())
-                            : plugin.getVoiceBridge().getPortableSession(player.getUniqueId());
-                }
-                boolean liveNow = activeSession != null && activeSession.isRunning() && activeSession.isLiveAudio();
 
-                player.sendMessage(TextUtil.color("&a&l━━━ Tu Spotify • " + devName + " ━━━"));
-                player.sendMessage(TextUtil.color("&7• Corneta: " + (hasSpeaker ? "&f" + linkedSummary : "&eSin vincular")));
-                player.sendMessage(TextUtil.color("&7• Audio real (DJ): " + (liveNow
-                        ? "&aActivo en vivo (Simple Voice Chat)"
-                        : (bridge.isRunning() ? "&7En espera (abre CornetaSpotify.exe)" : "&8Desactivado"))));
+                player.sendMessage(TextUtil.color("&a&l━━━ Tus Cornetas Spotify • " + devName + " ━━━"));
+                if (speakers.isEmpty()) {
+                    player.sendMessage(TextUtil.color("&7• Cornetas: &eSin vincular &8(mira una JBL o lleva tu Bluetooth)"));
+                } else {
+                    for (SpeakerLink sp : speakers) {
+                        if (!sp.isLinked()) continue;
+                        boolean isActive = sp.getId().equals(activeId);
+                        PlaybackSession sess = sp.getMode() == LinkMode.FIXED
+                                ? plugin.getVoiceBridge().getFixedSession(sp.getFixedKey())
+                                : plugin.getVoiceBridge().getPortableSession(player.getUniqueId());
+                        boolean liveNow = sess != null && sess.isRunning() && sess.isLiveAudio();
+                        String star = isActive ? "&a★ " : "&7• ";
+                        String liveTag = liveNow ? " &a[EN VIVO]" : "";
+                        player.sendMessage(TextUtil.color(star + "&e#" + sp.getId() + " &f" + sp.getName()
+                                + " &8(" + sp.getTargetSummary() + ")" + liveTag));
+
+                        var row = TextUtil.color("   ");
+                        if (bridge.isRunning()) {
+                            row = row.append(TextUtil.color("&b[Token #" + sp.getId() + "] ")
+                                    .clickEvent(ClickEvent.runCommand("/corneta spotify token " + sp.getId()))
+                                    .hoverEvent(HoverEvent.showText(TextUtil.color("&7Obtén el token exclusivo para &f" + sp.getName()))));
+                        }
+                        if (!isActive) {
+                            row = row.append(TextUtil.color("&a[Activar] ")
+                                    .clickEvent(ClickEvent.runCommand("/corneta spotify activar " + sp.getId()))
+                                    .hoverEvent(HoverEvent.showText(TextUtil.color("&7Usar esta corneta para Modo Espejo / comandos"))));
+                        }
+                        row = row.append(TextUtil.color("&c[Desvincular]")
+                                .clickEvent(ClickEvent.runCommand("/corneta spotify desvincular " + sp.getId()))
+                                .hoverEvent(HoverEvent.showText(TextUtil.color("&7Desvincula solo &f" + sp.getName()))));
+                        player.sendMessage(row);
+                    }
+                }
                 player.sendMessage(TextUtil.color("&7• Modo Espejo web: " + (hasMirror
                         ? (mirrorOn ? "&aConectado &8(" + link.getSpotifyAccountName() + ")" : "&eEn pausa &8(" + link.getSpotifyAccountName() + ")")
                         : "&7Opcional")));
 
-                // Botones clicables para que el jugador casi no escriba nada
                 var actions = TextUtil.color("");
-                if (!hasSpeaker) {
-                    actions = actions.append(TextUtil.color("&e&l[Vincular corneta] ")
-                            .clickEvent(ClickEvent.runCommand("/corneta spotify vincular"))
-                            .hoverEvent(HoverEvent.showText(TextUtil.color("&7Mira tu JBL Fija o lleva tu Bluetooth"))));
-                } else {
-                    actions = actions.append(TextUtil.color("&7[Desvincular] ")
-                            .clickEvent(ClickEvent.runCommand("/corneta spotify desvincular"))
-                            .hoverEvent(HoverEvent.showText(TextUtil.color("&7Quita el vínculo de tu corneta"))));
-                }
-
+                actions = actions.append(TextUtil.color("&e&l[+ Vincular corneta] ")
+                        .clickEvent(ClickEvent.runCommand("/corneta spotify vincular"))
+                        .hoverEvent(HoverEvent.showText(TextUtil.color("&7Mira otra JBL Fija o lleva tu Bluetooth para agregarla"))));
                 if (!hasMirror) {
                     if (hasDefaultClient || (link != null && !link.getClientId().isBlank())) {
                         actions = actions.append(TextUtil.color("&a&l[Conectar Spotify] ")
@@ -307,15 +322,19 @@ public class CornetaCommand implements CommandExecutor, TabCompleter {
                             .clickEvent(ClickEvent.runCommand("/corneta spotify desconectar"))
                             .hoverEvent(HoverEvent.showText(TextUtil.color("&7Borra tu sesión de Spotify"))));
                 }
-
-                if (bridge.isRunning()) {
-                    actions = actions.append(TextUtil.color("&b&l[Mi Token (CornetaSpotify.exe)]")
+                if (bridge.isRunning() && !hasSpeaker) {
+                    actions = actions.append(TextUtil.color("&b&l[Mi Token]")
                             .clickEvent(ClickEvent.runCommand("/corneta spotify token"))
                             .hoverEvent(HoverEvent.showText(TextUtil.color("&7Auto-vincula tu corneta y copia tu token para CornetaSpotify.exe"))));
                 }
                 player.sendMessage(actions);
             }
             case "vincular" -> {
+                String customName = args.length >= 3
+                        ? String.join(" ", Arrays.copyOfRange(args, 2, args.length)).trim()
+                        : null;
+                if (customName != null && customName.length() > 36) customName = customName.substring(0, 36);
+
                 Block target = player.getTargetBlockExact(6);
                 if (target != null && plugin.getFixedSpeakerManager().isFixedSpeaker(BlockKey.of(target))) {
                     BlockKey key = BlockKey.of(target);
@@ -325,58 +344,172 @@ public class CornetaCommand implements CommandExecutor, TabCompleter {
                         player.sendMessage(plugin.prefix().append(TextUtil.color("&cEsa Corneta JBL Fija pertenece a otro jugador.")));
                         return;
                     }
-                    mgr.linkFixed(player.getUniqueId(), player.getName(), key);
-                    PlayerLink link = mgr.get(player.getUniqueId());
+                    SpeakerLink sp = mgr.linkFixed(player.getUniqueId(), player.getName(), key, customName);
                     player.playSound(player.getLocation(), Sound.ENTITY_EXPERIENCE_ORB_PICKUP, 0.8f, 1.3f);
                     player.sendMessage(plugin.prefix().append(TextUtil.color(
-                            "&a✔ Corneta JBL Fija vinculada como &f" + link.getDeviceName() + "&a."
+                            "&a✔ Corneta JBL Fija vinculada como &e#" + sp.getId() + " &f" + sp.getName() + "&a."
                     )));
+                    player.sendMessage(TextUtil.color("&b&l[Copiar Token #" + sp.getId() + "]")
+                            .clickEvent(ClickEvent.runCommand("/corneta spotify token " + sp.getId()))
+                            .hoverEvent(HoverEvent.showText(TextUtil.color("&7Cada corneta tiene su propio token para usarlas a la vez"))));
                     return;
                 }
                 if (findAnyBluetooth(player) != null) {
-                    mgr.linkBluetooth(player.getUniqueId(), player.getName());
-                    PlayerLink link = mgr.get(player.getUniqueId());
+                    SpeakerLink sp = mgr.linkBluetooth(player.getUniqueId(), player.getName(), customName);
                     player.playSound(player.getLocation(), Sound.ENTITY_EXPERIENCE_ORB_PICKUP, 0.8f, 1.3f);
                     player.sendMessage(plugin.prefix().append(TextUtil.color(
-                            "&a✔ Cornetica Bluetooth vinculada como &f" + link.getDeviceName() + "&a."
+                            "&a✔ Cornetica Bluetooth vinculada como &e#" + sp.getId() + " &f" + sp.getName() + "&a."
                     )));
+                    player.sendMessage(TextUtil.color("&b&l[Copiar Token #" + sp.getId() + "]")
+                            .clickEvent(ClickEvent.runCommand("/corneta spotify token " + sp.getId()))
+                            .hoverEvent(HoverEvent.showText(TextUtil.color("&7Cada corneta tiene su propio token para usarlas a la vez"))));
                     return;
                 }
                 player.sendMessage(plugin.prefix().append(TextUtil.color("&cMira tu Corneta JBL Fija o lleva una Cornetica Bluetooth para vincularla.")));
             }
+            case "activar" -> {
+                if (args.length < 3) {
+                    player.sendMessage(plugin.prefix().append(TextUtil.color("&eUso: &f/corneta spotify activar <id>")));
+                    return;
+                }
+                String sid = args[2].trim();
+                if (mgr.activateSpeaker(player.getUniqueId(), sid)) {
+                    SpeakerLink sp = mgr.get(player.getUniqueId()).getSpeaker(sid);
+                    player.sendMessage(plugin.prefix().append(TextUtil.color(
+                            "&a✔ Corneta activa: &e#" + sp.getId() + " &f" + sp.getName()
+                    )));
+                } else {
+                    player.sendMessage(plugin.prefix().append(TextUtil.color("&cNo tienes una corneta vinculada con ID &f" + sid + "&c. Usa &e/corneta spotify estado&c.")));
+                }
+            }
             case "desvincular" -> {
+                if (args.length >= 3) {
+                    SpeakerLink removed = mgr.unlinkSpeakerById(player.getUniqueId(), args[2].trim());
+                    if (removed != null) {
+                        player.sendMessage(plugin.prefix().append(TextUtil.color("&eDesvinculaste &f#" + removed.getId() + " " + removed.getName() + "&e.")));
+                    } else {
+                        player.sendMessage(plugin.prefix().append(TextUtil.color("&cNo encontré ninguna corneta con ID &f" + args[2] + "&c.")));
+                    }
+                    return;
+                }
+                Block target = player.getTargetBlockExact(6);
+                if (target != null && plugin.getFixedSpeakerManager().isFixedSpeaker(BlockKey.of(target))) {
+                    var match = mgr.findSpeakerByFixedKey(BlockKey.of(target));
+                    if (match != null && match.playerLink().getPlayerUuid().equals(player.getUniqueId())) {
+                        SpeakerLink removed = mgr.unlinkSpeakerById(player.getUniqueId(), match.speaker().getId());
+                        if (removed != null) {
+                            player.sendMessage(plugin.prefix().append(TextUtil.color("&eDesvinculaste &f#" + removed.getId() + " " + removed.getName() + "&e.")));
+                            return;
+                        }
+                    }
+                }
                 if (mgr.unlinkSpeaker(player.getUniqueId())) {
-                    player.sendMessage(plugin.prefix().append(TextUtil.color("&eListo, desvinculaste tu corneta de Spotify.")));
+                    player.sendMessage(plugin.prefix().append(TextUtil.color("&eListo, desvinculaste tu corneta activa de Spotify.")));
                 } else {
                     player.sendMessage(plugin.prefix().append(TextUtil.color("&7No tenías ninguna corneta vinculada.")));
                 }
             }
             case "nombre" -> {
                 if (args.length < 3) {
-                    player.sendMessage(plugin.prefix().append(TextUtil.color("&eUso: &f/corneta spotify nombre <texto>")));
+                    player.sendMessage(plugin.prefix().append(TextUtil.color("&eUso: &f/corneta spotify nombre [id] <texto>")));
                     return;
                 }
-                String customName = String.join(" ", Arrays.copyOfRange(args, 2, args.length)).trim();
-                if (customName.length() > 36) customName = customName.substring(0, 36);
                 PlayerLink link = mgr.getOrCreate(player.getUniqueId(), player.getName());
-                link.setDeviceName(customName);
-                mgr.save();
-                player.sendMessage(plugin.prefix().append(TextUtil.color("&a✔ Tu corneta ahora se llama: &f" + customName)));
+                SpeakerLink targetSpeaker = null;
+                int nameStartIdx = 2;
+                if (args.length >= 4 && link.getSpeaker(args[2].trim()) != null) {
+                    targetSpeaker = link.getSpeaker(args[2].trim());
+                    nameStartIdx = 3;
+                } else {
+                    Block target = player.getTargetBlockExact(6);
+                    if (target != null && plugin.getFixedSpeakerManager().isFixedSpeaker(BlockKey.of(target))) {
+                        var match = mgr.findSpeakerByFixedKey(BlockKey.of(target));
+                        if (match != null && match.playerLink().getPlayerUuid().equals(player.getUniqueId())) {
+                            targetSpeaker = match.speaker();
+                        }
+                    }
+                    if (targetSpeaker == null) targetSpeaker = link.getActiveSpeaker();
+                }
+                String customName = String.join(" ", Arrays.copyOfRange(args, nameStartIdx, args.length)).trim();
+                if (customName.isBlank()) {
+                    player.sendMessage(plugin.prefix().append(TextUtil.color("&eEscribe el nuevo nombre de la corneta.")));
+                    return;
+                }
+                if (customName.length() > 36) customName = customName.substring(0, 36);
+                if (targetSpeaker != null) {
+                    targetSpeaker.setName(customName);
+                    mgr.save();
+                    player.sendMessage(plugin.prefix().append(TextUtil.color(
+                            "&a✔ Corneta &e#" + targetSpeaker.getId() + " &aahora se llama: &f" + customName
+                    )));
+                } else {
+                    link.setDeviceName(customName);
+                    mgr.save();
+                    player.sendMessage(plugin.prefix().append(TextUtil.color("&a✔ Tu corneta ahora se llama: &f" + customName)));
+                }
             }
             case "token" -> {
-                String autoLinked = mirror.autoLinkIfNeeded(player);
-                if (autoLinked != null) {
-                    player.sendMessage(plugin.prefix().append(TextUtil.color("&a✔ " + autoLinked)));
+                String explicitId = null;
+                boolean regen = false;
+                if (args.length >= 3) {
+                    String a2 = args[2].trim();
+                    if (a2.equalsIgnoreCase("nuevo")) {
+                        regen = true;
+                    } else {
+                        explicitId = a2;
+                        if (args.length >= 4 && args[3].equalsIgnoreCase("nuevo")) regen = true;
+                    }
                 }
-                boolean regen = args.length >= 3 && args[2].equalsIgnoreCase("nuevo");
-                String tok = mgr.ensureBridgeToken(player.getUniqueId(), player.getName(), regen);
+
+                SpeakerLink chosen = null;
+                if (explicitId != null) {
+                    PlayerLink existing = mgr.get(player.getUniqueId());
+                    chosen = existing != null ? existing.getSpeaker(explicitId) : null;
+                    if (chosen == null) {
+                        player.sendMessage(plugin.prefix().append(TextUtil.color("&cNo tienes una corneta con ID &f" + explicitId + "&c. Mira tus IDs en &e/corneta spotify estado&c.")));
+                        return;
+                    }
+                } else {
+                    // Si está mirando una JBL Fija suya, auto-vincular/seleccionar ESA sin borrar las demás
+                    Block target = player.getTargetBlockExact(6);
+                    if (target != null && plugin.getFixedSpeakerManager().isFixedSpeaker(BlockKey.of(target))) {
+                        BlockKey key = BlockKey.of(target);
+                        FixedSpeakerData data = plugin.getFixedSpeakerManager().get(key);
+                        boolean isOwner = data != null && data.getOwnerUuid() != null && data.getOwnerUuid().equals(player.getUniqueId());
+                        if (isOwner || player.hasPermission("cornetajbl.admin")) {
+                            boolean alreadyMine = mgr.findSpeakerByFixedKey(key) != null
+                                    && mgr.findSpeakerByFixedKey(key).playerLink().getPlayerUuid().equals(player.getUniqueId());
+                            chosen = mgr.linkFixed(player.getUniqueId(), player.getName(), key, null);
+                            if (!alreadyMine) {
+                                player.sendMessage(plugin.prefix().append(TextUtil.color(
+                                        "&a✔ Corneta JBL Fija agregada como &e#" + chosen.getId() + " &f" + chosen.getName() + "&a."
+                                )));
+                            }
+                        }
+                    }
+                    if (chosen == null) {
+                        String autoLinked = mirror.autoLinkIfNeeded(player);
+                        if (autoLinked != null) {
+                            player.sendMessage(plugin.prefix().append(TextUtil.color("&a✔ " + autoLinked)));
+                        }
+                        PlayerLink cur = mgr.get(player.getUniqueId());
+                        chosen = cur != null ? cur.getActiveSpeaker() : null;
+                    }
+                }
+
+                String tok = chosen != null
+                        ? mgr.ensureSpeakerToken(player.getUniqueId(), player.getName(), chosen.getId(), regen)
+                        : mgr.ensureBridgeToken(player.getUniqueId(), player.getName(), regen);
+                String label = chosen != null ? ("#" + chosen.getId() + " " + chosen.getName()) : "tu corneta";
                 player.sendMessage(plugin.prefix().append(TextUtil.color(
-                        regen ? "&aNuevo token generado (el anterior ya no sirve):" : "&aTu token personal:"
+                        regen
+                                ? "&aNuevo token para &f" + label + "&a (el anterior ya no sirve):"
+                                : "&aToken de &f" + label + "&a:"
                 )));
                 player.sendMessage(TextUtil.color("&e" + tok + " &8(clic para copiar)")
                         .clickEvent(ClickEvent.copyToClipboard(tok))
                         .hoverEvent(HoverEvent.showText(TextUtil.color("&aClic para copiar tu token secreto"))));
-                player.sendMessage(TextUtil.color("&7Solo copia el token y vuelve a &fCornetaSpotify.exe &7(se detecta y vincula solo, incluye DJ y modo navegador)."));
+                player.sendMessage(TextUtil.color("&7Solo copia el token y pégalo/ábrelo en &fCornetaSpotify.exe &7(soporta varias cornetas a la vez)."));
             }
             case "conectar" -> {
                 if (!mirror.isMirrorFeatureEnabled()) {
@@ -552,12 +685,28 @@ public class CornetaCommand implements CommandExecutor, TabCompleter {
                     .stream().filter(s -> s.startsWith(args[1])).toList();
         }
         if (args.length == 2 && args[0].equalsIgnoreCase("spotify")) {
-            return List.of("estado", "vincular", "desvincular", "nombre", "token", "conectar", "codigo", "listo", "espejo", "desconectar")
+            return List.of("estado", "vincular", "activar", "desvincular", "nombre", "token", "conectar", "codigo", "listo", "espejo", "desconectar")
                     .stream().filter(s -> s.startsWith(args[1].toLowerCase())).toList();
         }
         if (args.length == 3 && args[0].equalsIgnoreCase("spotify")) {
-            if (args[1].equalsIgnoreCase("token")) return List.of("nuevo");
-            if (args[1].equalsIgnoreCase("espejo")) return List.of("on", "off");
+            String s = args[1].toLowerCase();
+            if (s.equals("token") || s.equals("activar") || s.equals("desvincular") || s.equals("nombre")) {
+                List<String> out = new ArrayList<>();
+                if (s.equals("token")) out.add("nuevo");
+                if (sender instanceof Player p) {
+                    PlayerLink link = plugin.getPlayerSpotifyManager().get(p.getUniqueId());
+                    if (link != null) {
+                        for (SpeakerLink sp : link.getSpeakers()) {
+                            out.add(sp.getId());
+                        }
+                    }
+                }
+                return out.stream().filter(x -> x.startsWith(args[2].toLowerCase())).toList();
+            }
+            if (s.equals("espejo")) return List.of("on", "off");
+        }
+        if (args.length == 4 && args[0].equalsIgnoreCase("spotify") && args[1].equalsIgnoreCase("token")) {
+            return List.of("nuevo").stream().filter(x -> x.startsWith(args[3].toLowerCase())).toList();
         }
         if (args.length == 2 && args[0].equalsIgnoreCase("admin") && sender.hasPermission("cornetajbl.admin")) {
             return List.of("dar", "reload", "oauth")

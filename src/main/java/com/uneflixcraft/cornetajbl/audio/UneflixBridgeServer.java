@@ -8,6 +8,8 @@ import com.uneflixcraft.cornetajbl.CornetaJblPlugin;
 import com.uneflixcraft.cornetajbl.audio.SpotifyMirrorService.PendingPkce;
 import com.uneflixcraft.cornetajbl.manager.PlayerSpotifyManager.LinkMode;
 import com.uneflixcraft.cornetajbl.manager.PlayerSpotifyManager.PlayerLink;
+import com.uneflixcraft.cornetajbl.manager.PlayerSpotifyManager.SpeakerLink;
+import com.uneflixcraft.cornetajbl.manager.PlayerSpotifyManager.SpeakerMatch;
 import com.uneflixcraft.cornetajbl.model.BlockKey;
 import com.uneflixcraft.cornetajbl.model.FixedSpeakerData;
 import com.uneflixcraft.cornetajbl.model.SongInfo;
@@ -44,7 +46,21 @@ import java.util.concurrent.atomic.AtomicLong;
  */
 public class UneflixBridgeServer {
 
-    private record AuthTarget(boolean isGlobal, PlayerLink playerLink) {}
+    private record AuthTarget(boolean isGlobal, PlayerLink playerLink, SpeakerLink speaker) {
+        String label(String globalName) {
+            if (isGlobal) return globalName;
+            return speaker != null ? speaker.getName() : playerLink.getDeviceName();
+        }
+        boolean hasSpeakerLinked() {
+            return speaker != null && speaker.isLinked();
+        }
+        LinkMode mode() {
+            return speaker != null ? speaker.getMode() : LinkMode.NONE;
+        }
+        BlockKey fixedKey() {
+            return speaker != null ? speaker.getFixedKey() : null;
+        }
+    }
 
     private static final String DEFAULT_PLACEHOLDER_TOKEN = "cambia-este-token-secreto";
     private static final int MAX_BODY_BYTES = 16 * 1024;
@@ -208,12 +224,13 @@ public class UneflixBridgeServer {
             obj.addProperty("target", getLinkedSummary());
             fillSessionStatus(obj, findGlobalSession(), readGlobalVolume());
         } else {
-            PlayerLink link = auth.playerLink();
+            SpeakerLink sp = auth.speaker();
             obj.addProperty("scope", "player");
-            obj.addProperty("device", link.getDeviceName());
-            obj.addProperty("linked", link.hasSpeakerLinked());
-            obj.addProperty("target", link.getLinkedSummary());
-            fillSessionStatus(obj, findPlayerSession(link), readPlayerVolume(link));
+            obj.addProperty("speakerId", sp != null ? sp.getId() : "");
+            obj.addProperty("device", auth.label(deviceName));
+            obj.addProperty("linked", auth.hasSpeakerLinked());
+            obj.addProperty("target", sp != null ? sp.getTargetSummary() : "Ninguna");
+            fillSessionStatus(obj, findSession(auth), readSpeakerVolumeForAuth(auth));
         }
         sendJson(exchange, 200, obj);
     }
@@ -270,7 +287,7 @@ public class UneflixBridgeServer {
 
         boolean hasTarget = auth.isGlobal()
                 ? (linkedFixedKey != null || linkedBluetoothOwner != null)
-                : auth.playerLink().hasSpeakerLinked();
+                : auth.hasSpeakerLinked();
 
         if (!hasTarget) {
             sendJson(exchange, 409, errorJson("No hay ninguna corneta vinculada. Usa /corneta spotify vincular dentro del juego."));
@@ -349,14 +366,14 @@ public class UneflixBridgeServer {
         long durationMs = getOptionalLong(body, "duration_ms", "durationMs") != null
                 ? Math.max(0L, getOptionalLong(body, "duration_ms", "durationMs"))
                 : 0L;
-        String label = auth.isGlobal() ? deviceName : auth.playerLink().getDeviceName();
+        String label = auth.label(deviceName);
         SongInfo song = new SongInfo("live", title, artist, durationMs, label);
         Bukkit.getScheduler().runTask(plugin, () -> {
             PlaybackSession s = findSession(auth);
             if (s != null && s.isRunning() && s.isLiveAudio()) {
                 s.updateSongMetadata(song);
             }
-            if (!auth.isGlobal() && auth.playerLink().getMode() == LinkMode.BLUETOOTH) {
+            if (!auth.isGlobal() && auth.mode() == LinkMode.BLUETOOTH) {
                 Player p = Bukkit.getPlayer(auth.playerLink().getPlayerUuid());
                 if (p != null && p.isOnline()) {
                     p.sendActionBar(TextUtil.color("&a♫ [" + label + "] &f" + TextUtil.truncate(title, 34)));
@@ -377,12 +394,12 @@ public class UneflixBridgeServer {
         // Si el stream de audio real (POST /audio) está activo, no lanzar YouTube: solo actualizar metadata
         if (isLiveHint || isLiveStreamActive(auth)) {
             String displayTitle = title.isBlank() ? "Spotify en vivo" : title;
-            String label = auth.isGlobal() ? deviceName : auth.playerLink().getDeviceName();
+            String label = auth.label(deviceName);
             SongInfo song = new SongInfo("live", displayTitle, artist, durationMs, label);
             Bukkit.getScheduler().runTask(plugin, () -> {
                 PlaybackSession live = ensureLiveSession(auth, song);
                 if (live != null) live.updateSongMetadata(song);
-                if (!auth.isGlobal() && auth.playerLink().getMode() == LinkMode.BLUETOOTH) {
+                if (!auth.isGlobal() && auth.mode() == LinkMode.BLUETOOTH) {
                     Player p = Bukkit.getPlayer(auth.playerLink().getPlayerUuid());
                     if (p != null && p.isOnline()) {
                         p.sendActionBar(TextUtil.color("&a♫ [" + label + "] &f" + TextUtil.truncate(displayTitle, 34)));
@@ -415,7 +432,7 @@ public class UneflixBridgeServer {
             return;
         }
 
-        String label = auth.isGlobal() ? deviceName : auth.playerLink().getDeviceName();
+        String label = auth.label(deviceName);
         final String finalQuery = query;
         Long requestedPos = getOptionalLong(body, "position_ms", "positionMs", "position");
         final long initialPosMs = requestedPos != null ? Math.max(0L, requestedPos) : 0L;
@@ -455,7 +472,9 @@ public class UneflixBridgeServer {
     }
 
     private String authKey(AuthTarget auth) {
-        return auth.isGlobal() ? "global" : auth.playerLink().getPlayerUuid().toString();
+        if (auth.isGlobal()) return "global";
+        String spId = auth.speaker() != null ? auth.speaker().getId() : "0";
+        return auth.playerLink().getPlayerUuid() + ":" + spId;
     }
 
     private PlaybackSession ensureLiveSession(AuthTarget auth, SongInfo metadata) {
@@ -474,15 +493,14 @@ public class UneflixBridgeServer {
             }
             return null;
         }
-        PlayerLink link = auth.playerLink();
-        if (link.getMode() == LinkMode.FIXED && link.getFixedKey() != null) {
-            FixedSpeakerData data = plugin.getFixedSpeakerManager().get(link.getFixedKey());
+        if (auth.mode() == LinkMode.FIXED && auth.fixedKey() != null) {
+            FixedSpeakerData data = plugin.getFixedSpeakerManager().get(auth.fixedKey());
             if (data == null) return null;
-            Player owner = Bukkit.getPlayer(link.getPlayerUuid());
+            Player owner = Bukkit.getPlayer(auth.playerLink().getPlayerUuid());
             return plugin.getVoiceBridge().startOrGetLiveFixedSession(data, metadata, owner);
         }
-        if (link.getMode() == LinkMode.BLUETOOTH) {
-            Player p = Bukkit.getPlayer(link.getPlayerUuid());
+        if (auth.mode() == LinkMode.BLUETOOTH) {
+            Player p = Bukkit.getPlayer(auth.playerLink().getPlayerUuid());
             if (p == null || !p.isOnline()) return null;
             ItemStack bt = findBluetoothSpeaker(p);
             if (bt == null) return null;
@@ -503,7 +521,7 @@ public class UneflixBridgeServer {
         }
         boolean hasTarget = auth.isGlobal()
                 ? (linkedFixedKey != null || linkedBluetoothOwner != null)
-                : auth.playerLink().hasSpeakerLinked();
+                : auth.hasSpeakerLinked();
         if (!hasTarget) {
             sendJson(exchange, 409, errorJson("No hay ninguna corneta vinculada."));
             return;
@@ -513,7 +531,7 @@ public class UneflixBridgeServer {
         long streamId = audioStreamSeq.getAndIncrement();
         activeAudioStreams.put(key, streamId);
 
-        String label = auth.isGlobal() ? deviceName : auth.playerLink().getDeviceName();
+        String label = auth.label(deviceName);
         plugin.getLogger().info("[Uneflix Server] Audio en vivo conectado para " + label + " (stream #" + streamId + ").");
 
         byte[] header = new byte[8];
@@ -640,9 +658,8 @@ public class UneflixBridgeServer {
         if (auth.isGlobal()) {
             playOnSpeaker(linkedFixedKey, linkedBluetoothOwner, label, song, initialPosMs);
         } else {
-            PlayerLink link = auth.playerLink();
-            BlockKey fixed = link.getMode() == LinkMode.FIXED ? link.getFixedKey() : null;
-            UUID btOwner = link.getMode() == LinkMode.BLUETOOTH ? link.getPlayerUuid() : null;
+            BlockKey fixed = auth.mode() == LinkMode.FIXED ? auth.fixedKey() : null;
+            UUID btOwner = auth.mode() == LinkMode.BLUETOOTH ? auth.playerLink().getPlayerUuid() : null;
             playOnSpeaker(fixed, btOwner, label, song, initialPosMs);
         }
     }
@@ -671,11 +688,10 @@ public class UneflixBridgeServer {
             if (linkedFixedKey != null) plugin.getVoiceBridge().stopFixed(linkedFixedKey);
             else if (linkedBluetoothOwner != null) plugin.getVoiceBridge().stopPortable(linkedBluetoothOwner);
         } else {
-            PlayerLink link = auth.playerLink();
-            if (link.getMode() == LinkMode.FIXED && link.getFixedKey() != null) {
-                plugin.getVoiceBridge().stopFixed(link.getFixedKey());
-            } else if (link.getMode() == LinkMode.BLUETOOTH) {
-                plugin.getVoiceBridge().stopPortable(link.getPlayerUuid());
+            if (auth.mode() == LinkMode.FIXED && auth.fixedKey() != null) {
+                plugin.getVoiceBridge().stopFixed(auth.fixedKey());
+            } else if (auth.mode() == LinkMode.BLUETOOTH) {
+                plugin.getVoiceBridge().stopPortable(auth.playerLink().getPlayerUuid());
             }
         }
     }
@@ -684,9 +700,8 @@ public class UneflixBridgeServer {
         if (auth.isGlobal()) {
             applySpeakerVolume(linkedFixedKey, linkedBluetoothOwner, volume);
         } else {
-            PlayerLink link = auth.playerLink();
-            BlockKey fixed = link.getMode() == LinkMode.FIXED ? link.getFixedKey() : null;
-            UUID btOwner = link.getMode() == LinkMode.BLUETOOTH ? link.getPlayerUuid() : null;
+            BlockKey fixed = auth.mode() == LinkMode.FIXED ? auth.fixedKey() : null;
+            UUID btOwner = auth.mode() == LinkMode.BLUETOOTH ? auth.playerLink().getPlayerUuid() : null;
             applySpeakerVolume(fixed, btOwner, volume);
         }
     }
@@ -717,9 +732,9 @@ public class UneflixBridgeServer {
         return readSpeakerVolume(linkedFixedKey, linkedBluetoothOwner);
     }
 
-    private double readPlayerVolume(PlayerLink link) {
-        BlockKey fixed = link.getMode() == LinkMode.FIXED ? link.getFixedKey() : null;
-        UUID btOwner = link.getMode() == LinkMode.BLUETOOTH ? link.getPlayerUuid() : null;
+    private double readSpeakerVolumeForAuth(AuthTarget auth) {
+        BlockKey fixed = auth.mode() == LinkMode.FIXED ? auth.fixedKey() : null;
+        UUID btOwner = auth.mode() == LinkMode.BLUETOOTH ? auth.playerLink().getPlayerUuid() : null;
         return readSpeakerVolume(fixed, btOwner);
     }
 
@@ -739,22 +754,19 @@ public class UneflixBridgeServer {
     }
 
     private PlaybackSession findSession(AuthTarget auth) {
-        return auth.isGlobal() ? findGlobalSession() : findPlayerSession(auth.playerLink());
+        if (auth.isGlobal()) return findGlobalSession();
+        if (auth.mode() == LinkMode.FIXED && auth.fixedKey() != null) {
+            return plugin.getVoiceBridge().getFixedSession(auth.fixedKey());
+        }
+        if (auth.mode() == LinkMode.BLUETOOTH) {
+            return plugin.getVoiceBridge().getPortableSession(auth.playerLink().getPlayerUuid());
+        }
+        return null;
     }
 
     private PlaybackSession findGlobalSession() {
         if (linkedFixedKey != null) return plugin.getVoiceBridge().getFixedSession(linkedFixedKey);
         if (linkedBluetoothOwner != null) return plugin.getVoiceBridge().getPortableSession(linkedBluetoothOwner);
-        return null;
-    }
-
-    private PlaybackSession findPlayerSession(PlayerLink link) {
-        if (link.getMode() == LinkMode.FIXED && link.getFixedKey() != null) {
-            return plugin.getVoiceBridge().getFixedSession(link.getFixedKey());
-        }
-        if (link.getMode() == LinkMode.BLUETOOTH) {
-            return plugin.getVoiceBridge().getPortableSession(link.getPlayerUuid());
-        }
         return null;
     }
 
@@ -773,13 +785,13 @@ public class UneflixBridgeServer {
         if (!globalToken.isBlank() && MessageDigest.isEqual(
                 provided.getBytes(StandardCharsets.UTF_8),
                 globalToken.getBytes(StandardCharsets.UTF_8))) {
-            return new AuthTarget(true, null);
+            return new AuthTarget(true, null, null);
         }
 
-        // 2. Verificar token personal de cada jugador
-        PlayerLink link = plugin.getPlayerSpotifyManager().findByBridgeToken(provided);
-        if (link != null) {
-            return new AuthTarget(false, link);
+        // 2. Verificar token personal de cada corneta vinculada por jugador
+        SpeakerMatch match = plugin.getPlayerSpotifyManager().findSpeakerByToken(provided);
+        if (match != null) {
+            return new AuthTarget(false, match.playerLink(), match.speaker());
         }
         return null;
     }

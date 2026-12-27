@@ -40,10 +40,13 @@ public class CornetaGuiManager {
         Inventory inv = Bukkit.createInventory(holder, 36, TextUtil.color("&b&l🔊 Cornetica Bluetooth"));
         holder.setInventory(inv);
 
-        boolean personalLinked = plugin.getPlayerSpotifyManager().isBluetoothLinked(player.getUniqueId());
-        var personalLink = personalLinked ? plugin.getPlayerSpotifyManager().get(player.getUniqueId()) : null;
-        String spotifyBadge = personalLink != null
-                ? personalLink.getDeviceName() + (personalLink.isMirrorEnabled() ? " &8(&aEspejo ON&8)" : "")
+        var btSpeaker = plugin.getPlayerSpotifyManager().findBluetoothSpeakerLink(player.getUniqueId());
+        var playerLink = plugin.getPlayerSpotifyManager().get(player.getUniqueId());
+        boolean mirrorActiveOnBt = btSpeaker != null && playerLink != null
+                && playerLink.isMirrorEnabled()
+                && btSpeaker.getId().equals(playerLink.getActiveSpeakerId());
+        String spotifyBadge = btSpeaker != null
+                ? btSpeaker.getName() + (mirrorActiveOnBt ? " &8(&aEspejo ON&8)" : "")
                 : (plugin.getUneflixBridgeServer().isLinkedToBluetoothOwner(player.getUniqueId())
                     ? plugin.getUneflixBridgeServer().getDeviceName()
                     : null);
@@ -65,9 +68,12 @@ public class CornetaGuiManager {
         Inventory inv = Bukkit.createInventory(holder, 36, TextUtil.color("&c&l🔊 Corneta JBL Fija"));
         holder.setInventory(inv);
 
-        var personalLink = plugin.getPlayerSpotifyManager().findByFixedKey(key);
-        String spotifyBadge = personalLink != null
-                ? personalLink.getDeviceName() + (personalLink.isMirrorEnabled() ? " &8(&aEspejo ON&8)" : "")
+        var fixedMatch = plugin.getPlayerSpotifyManager().findSpeakerByFixedKey(key);
+        boolean mirrorActiveOnFixed = fixedMatch != null
+                && fixedMatch.playerLink().isMirrorEnabled()
+                && fixedMatch.speaker().getId().equals(fixedMatch.playerLink().getActiveSpeakerId());
+        String spotifyBadge = fixedMatch != null
+                ? fixedMatch.speaker().getName() + (mirrorActiveOnFixed ? " &8(&aEspejo ON&8)" : "")
                 : (plugin.getUneflixBridgeServer().isLinkedToFixed(key)
                     ? plugin.getUneflixBridgeServer().getDeviceName()
                     : null);
