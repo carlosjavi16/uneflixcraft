@@ -617,22 +617,26 @@ fn run_app(force_reset: bool, force_update: bool, verbose: bool, no_mute: bool) 
         save_config(&cfg_path, &cfg);
 
         // Paso 3: Configurar API Key oficial de Spotify Soloist (solo 1 vez)
-        if !cfg.soloist_key_configured
-            || !has_file_content(&soloist_data_dir.join("credentials").join("api_key"))
-        {
-            if !setup_soloist_api_key(
-                &exe_dir,
-                &soloist_bin,
-                &soloist_data_dir,
-                &cfg.token,
-                &theme,
-                &logger,
-                ansi_enabled,
-                &mut stdin_hub,
-            ) {
-                pause_exit(&theme, &mut stdin_hub);
-                return;
+        let api_key_file = soloist_data_dir.join("credentials").join("api_key");
+        if has_file_content(&api_key_file) {
+            if !cfg.soloist_key_configured {
+                cfg.soloist_key_configured = true;
+                save_config(&cfg_path, &cfg);
+                logger.log("API Key existente detectada en soloist_data/credentials/api_key; omitiendo Paso 3.");
             }
+        } else if !setup_soloist_api_key(
+            &exe_dir,
+            &soloist_bin,
+            &soloist_data_dir,
+            &cfg.token,
+            &theme,
+            &logger,
+            ansi_enabled,
+            &mut stdin_hub,
+        ) {
+            pause_exit(&theme, &mut stdin_hub);
+            return;
+        } else {
             cfg.soloist_key_configured = true;
             save_config(&cfg_path, &cfg);
         }
@@ -1592,41 +1596,89 @@ fn run_soloist_setup_key(
     api_key: &str,
     logger: &AppLogger,
 ) -> Result<(), String> {
-    let mut cmd = Command::new(soloist_bin);
-    cmd.current_dir(exe_dir)
-        .args(["setup-api-key", "--data-dir", "soloist_data"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    hide_window(&mut cmd);
-
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("No se pudo ejecutar soloist.exe: {}", e))?;
-
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = writeln!(stdin, "{}", api_key.trim());
-        let _ = stdin.flush();
+    let clean_key = api_key.trim();
+    if clean_key.is_empty() {
+        return Err("La API Key está vacía.".to_string());
     }
 
-    let output = child
-        .wait_with_output()
-        .map_err(|e| format!("Error esperando a soloist.exe: {}", e))?;
+    for attempt in 0..2 {
+        // Evitar "cannot lock data directory" si quedó un soloist.exe colgado en esta carpeta
+        stop_local_soloist_processes(exe_dir, logger);
 
-    let out_txt = String::from_utf8_lossy(&output.stdout);
-    let err_txt = String::from_utf8_lossy(&output.stderr);
-    if !out_txt.trim().is_empty() {
-        logger.log(&format!("setup-api-key stdout: {}", out_txt.trim()));
-    }
-    if !err_txt.trim().is_empty() {
-        logger.log(&format!("setup-api-key stderr: {}", err_txt.trim()));
+        let mut cmd = Command::new(soloist_bin);
+        cmd.current_dir(exe_dir)
+            .args(["setup-api-key", "--data-dir", "soloist_data"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        hide_window(&mut cmd);
+
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("No se pudo ejecutar soloist.exe: {}", e))?;
+
+        if let Some(mut stdin) = child.stdin.take() {
+            if let Err(e) = writeln!(stdin, "{}", clean_key).and_then(|()| stdin.flush()) {
+                logger.log(&format!("Error escribiendo API Key en stdin: {}", e));
+            }
+        }
+
+        let output = child
+            .wait_with_output()
+            .map_err(|e| format!("Error esperando a soloist.exe: {}", e))?;
+
+        let out_txt = String::from_utf8_lossy(&output.stdout);
+        let err_txt = String::from_utf8_lossy(&output.stderr);
+        if !out_txt.trim().is_empty() {
+            logger.log(&format!("setup-api-key stdout: {}", out_txt.trim()));
+        }
+        if !err_txt.trim().is_empty() {
+            logger.log(&format!("setup-api-key stderr: {}", err_txt.trim()));
+        }
+
+        if output.status.success() {
+            return Ok(());
+        }
+
+        let combined = format!("{}\n{}", err_txt.trim(), out_txt.trim());
+        if looks_like_lock_error(&combined) {
+            if attempt == 0 {
+                logger.log("soloist_data bloqueado al guardar API Key; reintentando tras esperar...");
+                thread::sleep(Duration::from_millis(800));
+                continue;
+            }
+            return Err(
+                "No se pudo guardar la clave porque soloist_data sigue bloqueada por otro proceso soloist.exe."
+                    .to_string(),
+            );
+        }
+
+        let detail = if !err_txt.trim().is_empty() {
+            err_txt.trim()
+        } else {
+            out_txt.trim()
+        };
+        if detail.is_empty() {
+            return Err(format!(
+                "No se pudo guardar la API Key (código de salida: {}).",
+                output.status
+            ));
+        }
+        return Err(format!(
+            "No se pudo guardar la API Key: {}",
+            truncate_chars(detail, 120)
+        ));
     }
 
-    if output.status.success() {
-        Ok(())
-    } else {
-        Err("Spotify no aceptó esa clave. Revisa que copiaste la API Key completa.".to_string())
-    }
+    Err("No se pudo guardar la API Key.".to_string())
+}
+
+fn looks_like_lock_error(text: &str) -> bool {
+    let low = text.to_lowercase();
+    low.contains("cannot lock")
+        || low.contains("lock data directory")
+        || low.contains("bloqueada una parte del archivo")
+        || low.contains("used by another process")
 }
 
 // --- MODO SOLOIST OFICIAL + DASHBOARD BONITO + AUTO-MUTE ---
@@ -1728,13 +1780,20 @@ fn run_soloist_speaker(
     ));
 
     let maybe_invalid_key = Arc::new(Mutex::new(false));
+    let saw_lock_error = Arc::new(Mutex::new(false));
     let token_revoked = Arc::new(Mutex::new(false));
     if let Some(stdout) = child.stdout.take() {
         let log_out = logger.clone();
         let key_flag = Arc::clone(&maybe_invalid_key);
+        let lock_flag = Arc::clone(&saw_lock_error);
         thread::spawn(move || {
             let reader = BufReader::new(stdout);
             for line in reader.lines().map_while(Result::ok) {
+                if looks_like_lock_error(&line) {
+                    if let Ok(mut f) = lock_flag.lock() {
+                        *f = true;
+                    }
+                }
                 if looks_like_invalid_key_log(&line) {
                     if let Ok(mut f) = key_flag.lock() {
                         *f = true;
@@ -1747,9 +1806,15 @@ fn run_soloist_speaker(
     if let Some(stderr) = child.stderr.take() {
         let log_err = logger.clone();
         let key_flag = Arc::clone(&maybe_invalid_key);
+        let lock_flag = Arc::clone(&saw_lock_error);
         thread::spawn(move || {
             let reader = BufReader::new(stderr);
             for line in reader.lines().map_while(Result::ok) {
+                if looks_like_lock_error(&line) {
+                    if let Ok(mut f) = lock_flag.lock() {
+                        *f = true;
+                    }
+                }
                 if looks_like_invalid_key_log(&line) {
                     if let Ok(mut f) = key_flag.lock() {
                         *f = true;
@@ -1826,8 +1891,12 @@ fn run_soloist_speaker(
             let ran_secs = started.elapsed().as_secs();
             logger.log(&format!("soloist.exe terminó con estado {} tras {}s.", st, ran_secs));
             let flagged = maybe_invalid_key.lock().map(|v| *v).unwrap_or(false);
+            let locked = saw_lock_error.lock().map(|v| *v).unwrap_or(false);
             if !soloist_bin.exists() {
                 return SoloistExit::MissingBinary;
+            }
+            if !st.success() && locked {
+                return SoloistExit::Crashed { ran_secs };
             }
             if !st.success() && flagged {
                 return SoloistExit::MaybeInvalidKey;
