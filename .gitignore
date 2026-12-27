@@ -15,6 +15,9 @@ __pycache__/
 # Secretos locales (contiene tu oauth-refresh-token personal de YouTube)
 /config.yml
 /UneSpotify/
+/CornetaSpotify-Windows/
+soloist_data/
+*.exe
 .env
 config.json
 cache/

@@ -1,20 +1,63 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::env;
-use std::fs;
+use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tungstenite::{connect, Message};
 
 const DEFAULT_SERVER_URL: &str = "http://135.148.171.88:10445";
 const SOLOIST_DOWNLOAD_URL: &str =
     "https://soloist-builds.spotifycdn.com/soloist_release_windows_x86_64.zip";
-const SPOTIFY_DEV_URL: &str = "https://developer.spotify.com/";
+const SPOTIFY_SOLOIST_KEY_URL: &str = "https://developer.spotify.com/dashboard/soloist";
+const BOX_INNER_WIDTH: usize = 56;
+const MIN_SOLOIST_VERSION: (u32, u32, u32) = (2, 1, 0);
+const MIN_SOLOIST_BYTES: u64 = 1_000_000; // ~1 MB mínimo para descartar descargas corruptas
+
+// --- Colores ANSI (tema limpio estilo Spotify) ---
+struct Theme {
+    enabled: bool,
+}
+
+impl Theme {
+    fn new(enabled: bool) -> Self {
+        Self { enabled }
+    }
+    fn green(&self, s: &str) -> String {
+        self.wrap("\x1b[38;2;30;215;96m", s)
+    }
+    fn bold_green(&self, s: &str) -> String {
+        self.wrap("\x1b[1;38;2;30;215;96m", s)
+    }
+    fn bold_white(&self, s: &str) -> String {
+        self.wrap("\x1b[1;97m", s)
+    }
+    fn gray(&self, s: &str) -> String {
+        self.wrap("\x1b[38;2;160;166;176m", s)
+    }
+    fn yellow(&self, s: &str) -> String {
+        self.wrap("\x1b[38;2;255;209;102m", s)
+    }
+    fn red(&self, s: &str) -> String {
+        self.wrap("\x1b[38;2;255;107;107m", s)
+    }
+    fn cyan(&self, s: &str) -> String {
+        self.wrap("\x1b[38;2;100;210;255m", s)
+    }
+    fn wrap(&self, code: &str, s: &str) -> String {
+        if self.enabled {
+            format!("{}{}\x1b[0m", code, s)
+        } else {
+            s.to_string()
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct AppConfig {
@@ -25,12 +68,182 @@ struct AppConfig {
     engine: String, // "soloist" | "librespot"
     #[serde(default)]
     soloist_key_configured: bool,
+    #[serde(default)]
+    soloist_etag: String,
+    #[serde(default)]
+    soloist_content_length: u64,
+    #[serde(default)]
+    soloist_version: String,
+}
+
+#[derive(Debug, Clone, Default)]
+struct RemoteSoloistMeta {
+    etag: String,
+    content_length: u64,
+    last_modified_unix: Option<u64>,
+}
+
+enum PostResult {
+    Ok(u16),
+    Unauthorized,
+    NoSpeakerLinked,
+    UnsupportedSeek,
+    Offline(String),
+}
+
+#[derive(Default)]
+struct PlayheadTracker {
+    position_ms: u64,
+    duration_ms: u64,
+    observed_at: Option<Instant>,
+    speed: f64,
+    last_seek_sent_at: Option<Instant>,
+    warned_unsupported_seek: bool,
+}
+
+impl PlayheadTracker {
+    fn expected_position_ms(&self) -> Option<u64> {
+        let obs = self.observed_at?;
+        let elapsed = obs.elapsed().as_millis() as f64;
+        let delta = if self.speed > 0.0 {
+            elapsed * self.speed
+        } else {
+            0.0
+        };
+        Some(self.position_ms.saturating_add(delta.round().max(0.0) as u64))
+    }
+
+    fn update(&mut self, pos_ms: u64, speed: f64) {
+        self.position_ms = pos_ms;
+        self.speed = speed;
+        self.observed_at = Some(Instant::now());
+    }
+
+    fn clear_track(&mut self) {
+        self.position_ms = 0;
+        self.duration_ms = 0;
+        self.observed_at = None;
+        self.speed = 0.0;
+    }
 }
 
 enum TokenCheck {
     Ok { device: String, linked: bool },
     Invalid,
     Offline,
+}
+
+#[derive(Clone, PartialEq)]
+enum ServerState {
+    Checking,
+    Online,
+    Offline,
+}
+
+#[derive(Clone, PartialEq)]
+enum SpotifyState {
+    Starting,
+    Connected,
+    Reconnecting,
+}
+
+#[derive(Clone, PartialEq)]
+enum MuteState {
+    Pending,
+    Muted,
+    ManualNeeded,
+}
+
+struct DashboardState {
+    device_name: String,
+    server: ServerState,
+    spotify: SpotifyState,
+    mute: MuteState,
+    title: String,
+    artist: String,
+    playback: String, // "playing" | "paused" | "stopped" | "idle"
+    volume: Option<i32>,
+    position_ms: u64,
+    duration_ms: u64,
+    recent: VecDeque<String>,
+    notice: Option<String>,
+    soloist_version: String,
+    theme: Theme,
+}
+
+impl DashboardState {
+    fn new(device_name: String, soloist_version: String, ansi_enabled: bool) -> Self {
+        Self {
+            device_name,
+            server: ServerState::Checking,
+            spotify: SpotifyState::Starting,
+            mute: MuteState::Pending,
+            title: String::new(),
+            artist: String::new(),
+            playback: "idle".to_string(),
+            volume: None,
+            position_ms: 0,
+            duration_ms: 0,
+            recent: VecDeque::with_capacity(4),
+            notice: None,
+            soloist_version,
+            theme: Theme::new(ansi_enabled),
+        }
+    }
+
+    fn push_event(&mut self, text: String) {
+        let stamp = local_hhmm();
+        let entry = format!("{}  {}", stamp, text);
+        if self.recent.len() >= 4 {
+            self.recent.pop_front();
+        }
+        self.recent.push_back(entry);
+    }
+}
+
+#[derive(Clone)]
+struct AppLogger {
+    path: PathBuf,
+    lock: Arc<Mutex<()>>,
+    verbose: bool,
+}
+
+impl AppLogger {
+    fn new(exe_dir: &Path, verbose: bool) -> Self {
+        let path = exe_dir.join("corneta.log");
+        // Rotar si supera ~1 MB para no acumular basura
+        if let Ok(meta) = fs::metadata(&path) {
+            if meta.len() > 1_048_576 {
+                let _ = fs::remove_file(&path);
+            }
+        }
+        let logger = Self {
+            path,
+            lock: Arc::new(Mutex::new(())),
+            verbose,
+        };
+        logger.log("===== Inicio de CornetaSpotify =====");
+        logger
+    }
+
+    fn log(&self, line: &str) {
+        let cleaned = line.trim_end_matches(&['\r', '\n'][..]);
+        if cleaned.is_empty() {
+            return;
+        }
+        if let Ok(_guard) = self.lock.lock() {
+            if let Ok(mut f) = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&self.path)
+            {
+                let _ = writeln!(f, "[{}] {}", local_hhmmss(), cleaned);
+            }
+        }
+        if self.verbose {
+            eprintln!("{}", cleaned);
+        }
+    }
 }
 
 fn main() {
@@ -41,7 +254,10 @@ fn main() {
     }
 
     let force_reset = args.iter().any(|a| a == "--reset");
-    run_app(force_reset);
+    let force_update = args.iter().any(|a| a == "--update");
+    let verbose = args.iter().any(|a| a == "--verbose");
+    let no_mute = args.iter().any(|a| a == "--no-mute");
+    run_app(force_reset, force_update, verbose, no_mute);
 }
 
 // --- MODO EVENTO (llamado automaticamente por librespot.exe --onevent) ---
@@ -105,27 +321,55 @@ fn run_event_sender() {
     post_event(&server_url, &token, payload, None);
 }
 
-fn post_event(server_url: &str, token: &str, payload: Value, label: Option<&str>) {
+fn post_event(
+    server_url: &str,
+    token: &str,
+    payload: Value,
+    logger: Option<&AppLogger>,
+) -> PostResult {
     let endpoint = format!("{}/event", server_url.trim_end_matches('/'));
     let act = payload
         .get("action")
         .and_then(|v| v.as_str())
         .unwrap_or("event")
         .to_string();
+    let is_seek = act == "seek";
     match ureq::post(&endpoint)
         .set("Authorization", &format!("Bearer {}", token))
         .timeout(Duration::from_secs(8))
         .send_json(payload)
     {
         Ok(r) => {
-            if let Some(lbl) = label {
-                println!("[OK] {} ({}) -> {}", act, r.status(), lbl);
-            } else {
-                eprintln!("[EVENTO] {} -> OK ({})", act, r.status());
+            let status = r.status();
+            if let Some(log) = logger {
+                log.log(&format!("EVENTO {} -> HTTP {}", act, status));
             }
+            PostResult::Ok(status)
+        }
+        Err(ureq::Error::Status(400, _)) if is_seek => {
+            if let Some(log) = logger {
+                log.log("EVENTO seek -> HTTP 400 (el plugin del servidor necesita actualizarse para seek)");
+            }
+            PostResult::UnsupportedSeek
+        }
+        Err(ureq::Error::Status(401, _)) => {
+            if let Some(log) = logger {
+                log.log(&format!("EVENTO {} -> HTTP 401 (token inválido o revocado)", act));
+            }
+            PostResult::Unauthorized
+        }
+        Err(ureq::Error::Status(409, _)) => {
+            if let Some(log) = logger {
+                log.log(&format!("EVENTO {} -> HTTP 409 (sin corneta vinculada)", act));
+            }
+            PostResult::NoSpeakerLinked
         }
         Err(e) => {
-            eprintln!("[EVENTO] Error enviando {} a MCServerHost: {}", act, e);
+            let msg = format!("Error enviando '{}' al servidor: {}", act, e);
+            if let Some(log) = logger {
+                log.log(&msg);
+            }
+            PostResult::Offline(msg)
         }
     }
 }
@@ -207,251 +451,1645 @@ fn extract_spotify_track_url(track_id: &str, uri: &str) -> Option<String> {
     None
 }
 
+struct StdinHub {
+    rx: Option<mpsc::Receiver<String>>,
+}
+
+impl StdinHub {
+    fn new() -> Self {
+        Self { rx: None }
+    }
+
+    fn receiver(&mut self) -> &mpsc::Receiver<String> {
+        if self.rx.is_none() {
+            let (tx, rx) = mpsc::channel::<String>();
+            thread::spawn(move || {
+                let mut buf = String::new();
+                while io::stdin().read_line(&mut buf).is_ok() {
+                    let line = buf.trim().to_string();
+                    buf.clear();
+                    if tx.send(line).is_err() {
+                        break;
+                    }
+                }
+            });
+            self.rx = Some(rx);
+        }
+        self.rx.as_ref().unwrap()
+    }
+
+    fn read_line_blocking(&mut self) -> String {
+        if let Some(rx) = &self.rx {
+            rx.recv().unwrap_or_default()
+        } else {
+            let mut buf = String::new();
+            let _ = io::stdin().read_line(&mut buf);
+            buf.trim().to_string()
+        }
+    }
+}
+
 // --- MODO APP PRINCIPAL (1 corneta por PC) ---
-fn run_app(force_reset: bool) {
+fn run_app(force_reset: bool, force_update: bool, verbose: bool, no_mute: bool) {
+    let ansi_enabled = init_console_ui("CornetaSpotify • CornetaJBL");
+    let theme = Theme::new(ansi_enabled);
+    let mut stdin_hub = StdinHub::new();
+
     let exe_dir = env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(|d| d.to_path_buf()))
         .unwrap_or_else(|| PathBuf::from("."));
 
-    println!("================================================================");
-    println!("  CornetaSpotify - Tu corneta real en la app de Spotify");
-    println!("================================================================");
-    println!();
+    // Aviso claro si el usuario abrió el .exe directamente desde dentro del .zip sin extraerlo
+    if looks_like_running_from_zip_temp(&exe_dir) {
+        print_header(
+            &theme,
+            ansi_enabled,
+            "¡Primero extrae la carpeta del ZIP!",
+            "Windows abrió este programa desde una carpeta temporal",
+        );
+        println!(
+            "  {} Cierra esta ventana.",
+            theme.bold_green("1.")
+        );
+        println!(
+            "  {} Haz clic derecho en {} -> {}.",
+            theme.bold_green("2."),
+            theme.bold_white("CornetaSpotify-Windows.zip"),
+            theme.bold_white("Extraer todo...")
+        );
+        println!(
+            "  {} Abre {} desde la carpeta extraída.",
+            theme.bold_green("3."),
+            theme.bold_white("CornetaSpotify.exe")
+        );
+        pause_exit(&theme, &mut stdin_hub);
+        return;
+    }
 
+    // Evitar 2 instancias abiertas a la vez (sin afectar al modo --event)
+    let _instance_guard = match acquire_single_instance_guard() {
+        Some(g) => g,
+        None => {
+            print_header(
+                &theme,
+                ansi_enabled,
+                "CornetaSpotify ya está abierto",
+                "Revisa tu barra de tareas o las ventanas abiertas",
+            );
+            println!(
+                "  {}",
+                theme.gray("Solo puede haber una ventana de CornetaSpotify abierta por PC.")
+            );
+            pause_exit(&theme, &mut stdin_hub);
+            return;
+        }
+    };
+
+    let logger = AppLogger::new(&exe_dir, verbose);
     let cfg_path = exe_dir.join("config.json");
     let cache_dir = exe_dir.join("cache");
     let soloist_data_dir = exe_dir.join("soloist_data");
 
+    // Limpiar sobras de actualizaciones anteriores y mover soloist.exe si quedó en subcarpeta
+    cleanup_leftover_files(&exe_dir, &logger);
+    rescue_misplaced_soloist(&exe_dir, &logger);
+
     if force_reset {
+        stop_local_soloist_processes(&exe_dir, &logger);
         let _ = fs::remove_file(&cfg_path);
         let _ = fs::remove_dir_all(&cache_dir);
         let _ = fs::remove_dir_all(&soloist_data_dir);
+        logger.log("Configuración reiniciada con --reset.");
     }
 
     let soloist_bin = exe_dir.join("soloist.exe");
     let librespot_bin = exe_dir.join("librespot.exe");
 
+    // Paso 1: Configuración inicial de la corneta de Minecraft
     let mut cfg = match load_config(&cfg_path) {
         Some(c) => c,
-        None => match setup_wizard(&cfg_path) {
+        None => match setup_wizard(&cfg_path, &theme, &logger, ansi_enabled, &mut stdin_hub) {
             Some(c) => c,
             None => {
-                pause_exit();
+                pause_exit(&theme, &mut stdin_hub);
                 return;
             }
         },
     };
 
-    // Si existe soloist.exe (motor oficial de Spotify), siempre usarlo con prioridad
-    let use_soloist = if soloist_bin.exists() {
+    // Paso 2: Asegurar motor oficial soloist.exe (descarga o auto-actualización si está viejo/corrupto)
+    let use_soloist = ensure_soloist_up_to_date(
+        &exe_dir,
+        &soloist_bin,
+        &cfg_path,
+        &mut cfg,
+        force_update,
+        &theme,
+        &logger,
+        ansi_enabled,
+    );
+
+    let use_soloist = if use_soloist {
         true
-    } else if cfg.engine == "soloist" {
-        show_soloist_install_help();
-        pause_exit();
-        return;
-    } else if librespot_bin.exists() {
-        println!("[INFO] Usando librespot.exe (respaldo para cuentas Premium viejas).");
-        println!("       Para cuentas nuevas sin error audio key, pon el oficial 'soloist.exe' en esta carpeta.");
+    } else if librespot_bin.exists() && cfg.engine != "soloist" {
+        print_header(
+            &theme,
+            ansi_enabled,
+            "Usando modo de respaldo",
+            "No se pudo bajar Spotify Soloist ahora mismo",
+        );
+        println!(
+            "  {}",
+            theme.gray("Se usará librespot.exe temporalmente para cuentas antiguas.")
+        );
         println!();
+        thread::sleep(Duration::from_secs(2));
         false
     } else {
-        show_soloist_install_help();
-        pause_exit();
+        show_soloist_manual_help(&theme, ansi_enabled, &mut stdin_hub);
+        pause_exit(&theme, &mut stdin_hub);
         return;
     };
 
     if use_soloist {
         cfg.engine = "soloist".to_string();
-        if !cfg.soloist_key_configured {
-            if !setup_soloist_api_key(&exe_dir, &soloist_bin, &soloist_data_dir) {
-                pause_exit();
+        save_config(&cfg_path, &cfg);
+
+        // Paso 3: Configurar API Key oficial de Spotify Soloist (solo 1 vez)
+        if !cfg.soloist_key_configured
+            || !has_file_content(&soloist_data_dir.join("credentials").join("api_key"))
+        {
+            if !setup_soloist_api_key(
+                &exe_dir,
+                &soloist_bin,
+                &soloist_data_dir,
+                &cfg.token,
+                &theme,
+                &logger,
+                ansi_enabled,
+                &mut stdin_hub,
+            ) {
+                pause_exit(&theme, &mut stdin_hub);
                 return;
             }
             cfg.soloist_key_configured = true;
             save_config(&cfg_path, &cfg);
         }
-        run_soloist_speaker(&exe_dir, &soloist_bin, &soloist_data_dir, &cfg);
+
+        // Ejecutar dashboard en vivo con auto-mute y auto-recuperación de soloist.exe
+        let mut quick_crashes: u32 = 0;
+        loop {
+            // Limpiar cualquier soloist.exe colgado en esta carpeta antes de arrancar
+            stop_local_soloist_processes(&exe_dir, &logger);
+
+            let outcome = run_soloist_speaker(
+                &exe_dir,
+                &soloist_bin,
+                &soloist_data_dir,
+                &cfg,
+                &logger,
+                ansi_enabled,
+                no_mute,
+            );
+            match outcome {
+                SoloistExit::Normal => break,
+                SoloistExit::TokenRevoked => {
+                    print_header(
+                        &theme,
+                        ansi_enabled,
+                        "Tu token de Minecraft cambió",
+                        "Necesitamos copiar tu token nuevo (tu Spotify sigue intacto)",
+                    );
+                    let _ = fs::remove_file(&cfg_path);
+                    match setup_wizard(&cfg_path, &theme, &logger, ansi_enabled, &mut stdin_hub) {
+                        Some(new_cfg) => {
+                            cfg.token = new_cfg.token;
+                            cfg.name = new_cfg.name;
+                            cfg.engine = "soloist".to_string();
+                            cfg.soloist_key_configured =
+                                has_file_content(&soloist_data_dir.join("credentials").join("api_key"));
+                            save_config(&cfg_path, &cfg);
+                            quick_crashes = 0;
+                            continue;
+                        }
+                        None => break,
+                    }
+                }
+                SoloistExit::MissingBinary => {
+                    logger.log("soloist.exe desapareció (posible antivirus); intentando reinstalar.");
+                    if !ensure_soloist_up_to_date(
+                        &exe_dir,
+                        &soloist_bin,
+                        &cfg_path,
+                        &mut cfg,
+                        true,
+                        &theme,
+                        &logger,
+                        ansi_enabled,
+                    ) {
+                        print_header(
+                            &theme,
+                            ansi_enabled,
+                            "No se encontró soloist.exe",
+                            "Es posible que tu antivirus lo haya puesto en cuarentena",
+                        );
+                        println!(
+                            "  {}",
+                            theme.gray("Permite soloist.exe en Seguridad de Windows y vuelve a abrir.")
+                        );
+                        break;
+                    }
+                    quick_crashes += 1;
+                    if quick_crashes >= 2 {
+                        break;
+                    }
+                }
+                SoloistExit::MaybeInvalidKey => {
+                    print_header(
+                        &theme,
+                        ansi_enabled,
+                        "Parece que tu clave de Spotify no es válida",
+                        "Vamos a actualizarla en un segundo",
+                    );
+                    let ans = prompt_with_hub(
+                        &mut stdin_hub,
+                        &format!(
+                            "  {} ",
+                            theme.bold_white("¿Abrir Spotify para copiar una clave nueva? (Enter = Sí, n = Salir):")
+                        ),
+                    );
+                    if is_no(&ans) {
+                        break;
+                    }
+                    if setup_soloist_api_key(
+                        &exe_dir,
+                        &soloist_bin,
+                        &soloist_data_dir,
+                        &cfg.token,
+                        &theme,
+                        &logger,
+                        ansi_enabled,
+                        &mut stdin_hub,
+                    ) {
+                        cfg.soloist_key_configured = true;
+                        save_config(&cfg_path, &cfg);
+                        quick_crashes = 0;
+                        continue;
+                    }
+                    break;
+                }
+                SoloistExit::Crashed { ran_secs } => {
+                    if ran_secs >= 30 {
+                        quick_crashes = 0;
+                    } else {
+                        quick_crashes += 1;
+                    }
+                    if quick_crashes >= 3 {
+                        print_header(
+                            &theme,
+                            ansi_enabled,
+                            "Spotify Soloist se cerró varias veces",
+                            "Intentando actualizar soloist.exe automáticamente",
+                        );
+                        if ensure_soloist_up_to_date(
+                            &exe_dir,
+                            &soloist_bin,
+                            &cfg_path,
+                            &mut cfg,
+                            true,
+                            &theme,
+                            &logger,
+                            ansi_enabled,
+                        ) && quick_crashes == 3
+                        {
+                            continue;
+                        }
+                        println!(
+                            "  {}",
+                            theme.gray("Revisa corneta.log para ver el detalle técnico.")
+                        );
+                        break;
+                    }
+                    logger.log(&format!(
+                        "soloist.exe se cerró inesperadamente ({}s); reiniciando ({}/3)...",
+                        ran_secs, quick_crashes
+                    ));
+                    thread::sleep(Duration::from_secs(3));
+                    continue;
+                }
+            }
+        }
     } else {
         if !has_credentials(&cache_dir) {
-            if !link_spotify_oauth(&exe_dir, &librespot_bin, &cache_dir, &cfg) {
-                pause_exit();
+            if !link_spotify_oauth(
+                &exe_dir,
+                &librespot_bin,
+                &cache_dir,
+                &cfg,
+                &theme,
+                &logger,
+                ansi_enabled,
+            ) {
+                pause_exit(&theme, &mut stdin_hub);
                 return;
             }
         }
-        run_librespot_speaker(&exe_dir, &librespot_bin, &cfg);
+        run_librespot_speaker(&exe_dir, &librespot_bin, &cfg, &theme, &logger, ansi_enabled);
     }
 
-    pause_exit();
+    pause_exit(&theme, &mut stdin_hub);
 }
 
-fn show_soloist_install_help() {
-    println!("================================================================");
-    println!("  FALTA 'soloist.exe' (cliente OFICIAL de Spotify Connect)");
-    println!("================================================================");
-    println!("  Spotify bloquea cuentas nuevas en librespot, pero su cliente");
-    println!("  OFICIAL 'Spotify Soloist' SI funciona como bocina real 100%,");
-    println!("  sin saltos y hasta para cuentas Free y Premium.");
+// --- PASO 1: ASISTENTE AUTOMÁTICO DEL TOKEN DE MINECRAFT ---
+fn setup_wizard(
+    cfg_path: &Path,
+    theme: &Theme,
+    logger: &AppLogger,
+    ansi_enabled: bool,
+    stdin_hub: &mut StdinHub,
+) -> Option<AppConfig> {
+    let server_url = DEFAULT_SERVER_URL.to_string();
+
+    print_header(
+        theme,
+        ansi_enabled,
+        "Paso 1 de 3 • Conecta tu corneta de Minecraft",
+        "Solo se hace una vez y queda guardado para siempre",
+    );
+
+    // 1. Si ya hay un token válido en el portapapeles, usarlo automáticamente
+    if let Some(clip) = read_clipboard() {
+        if looks_like_token(&clip) {
+            println!("  {}", theme.cyan("Detecté un token copiado en tu portapapeles, comprobando..."));
+            match check_token(&server_url, &clip) {
+                TokenCheck::Ok { device, linked } => {
+                    println!(
+                        "  {} {}",
+                        theme.bold_green("✓"),
+                        theme.bold_white(&format!("¡Listo! Corneta detectada: \"{}\"", device))
+                    );
+                    if !linked {
+                        println!(
+                            "  {}",
+                            theme.yellow("  Nota: recuerda mirar tu JBL o llevar tu Bluetooth en el juego.")
+                        );
+                    }
+                    let cfg = AppConfig {
+                        server_url,
+                        name: device,
+                        token: clip,
+                        engine: String::new(),
+                        soloist_key_configured: false,
+                        soloist_etag: String::new(),
+                        soloist_content_length: 0,
+                        soloist_version: String::new(),
+                    };
+                    save_config(cfg_path, &cfg);
+                    logger.log("Token detectado automáticamente al iniciar.");
+                    thread::sleep(Duration::from_millis(1200));
+                    return Some(cfg);
+                }
+                TokenCheck::Offline => {
+                    println!(
+                        "  {}",
+                        theme.yellow("El servidor de Minecraft no respondió aún, guardaré este token.")
+                    );
+                    let cfg = AppConfig {
+                        server_url,
+                        name: "Mi Corneta Uneflix".to_string(),
+                        token: clip,
+                        engine: String::new(),
+                        soloist_key_configured: false,
+                        soloist_etag: String::new(),
+                        soloist_content_length: 0,
+                        soloist_version: String::new(),
+                    };
+                    save_config(cfg_path, &cfg);
+                    thread::sleep(Duration::from_millis(1200));
+                    return Some(cfg);
+                }
+                TokenCheck::Invalid => {
+                    logger.log("El texto inicial del portapapeles parecía token pero no era válido.");
+                }
+            }
+        }
+    }
+
+    // 2. Vigilar el portapapeles en vivo hasta que el usuario haga clic en Minecraft
+    println!("  {}", theme.bold_white("Haz esto dentro de Minecraft:"));
     println!();
-    println!("  Por licencia de Spotify no podemos incluirlo en el .zip,");
-    println!("  pero bajarlo toma 1 minuto (1 sola vez):");
+    println!(
+        "    {} {}",
+        theme.bold_green("1."),
+        "Mira tu JBL Fija o lleva tu Cornetica Bluetooth"
+    );
+    println!(
+        "    {} Escribe {}",
+        theme.bold_green("2."),
+        theme.bold_white("/corneta spotify token")
+    );
+    println!(
+        "    {} {}",
+        theme.bold_green("3."),
+        "Haz clic en el token que aparece en el chat para copiarlo"
+    );
     println!();
-    println!("  1. Descarga soloist.exe oficial:");
-    println!("     {}", SOLOIST_DOWNLOAD_URL);
-    println!("  2. Extrae 'soloist.exe' DENTRO de esta misma carpeta.");
-    println!("  3. Genera tu API Key gratis (necesita Premium 1 sola vez):");
-    println!("     {}", SPOTIFY_DEV_URL);
-    println!("     -> Seccion 'Spotify Soloist API Key'");
-    println!("  4. Vuelve a abrir CornetaSpotify.exe y pega tu API Key.");
-    println!("================================================================");
+    println!(
+        "  {}",
+        theme.gray("No necesitas pegarlo aquí: en cuanto lo copies lo detectaré solo.")
+    );
+    println!(
+        "  {}",
+        theme.gray("(También puedes pegarlo y pulsar Enter si prefieres.)")
+    );
     println!();
-    let ans = prompt("  Abrir ambos enlaces oficiales en tu navegador ahora? (Enter = SI, n = NO): ");
-    if !is_no(&ans) {
-        open_url_in_browser(SOLOIST_DOWNLOAD_URL);
-        thread::sleep(Duration::from_millis(500));
-        open_url_in_browser(SPOTIFY_DEV_URL);
+
+    let rx = stdin_hub.receiver();
+    let initial_clip = read_clipboard().unwrap_or_default();
+    let mut last_seen = initial_clip;
+    let spinner = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+    let mut tick: usize = 0;
+
+    loop {
+        let mut candidate: Option<String> = None;
+
+        if let Ok(typed) = rx.try_recv() {
+            let clean = typed.split_whitespace().collect::<String>();
+            if !clean.is_empty() {
+                candidate = Some(clean);
+            }
+        } else if let Some(clip) = read_clipboard() {
+            if clip != last_seen {
+                last_seen = clip.clone();
+                let clean = clip.split_whitespace().collect::<String>();
+                if looks_like_token(&clean) {
+                    candidate = Some(clean);
+                }
+            }
+        }
+
+        if let Some(tok) = candidate {
+            clear_current_line(ansi_enabled);
+            println!("  {}", theme.cyan("Comprobando token con el servidor..."));
+            match check_token(&server_url, &tok) {
+                TokenCheck::Ok { device, linked } => {
+                    println!(
+                        "  {} {}",
+                        theme.bold_green("✓"),
+                        theme.bold_white(&format!("¡Conectado! Tu corneta es \"{}\"", device))
+                    );
+                    if !linked {
+                        println!(
+                            "  {}",
+                            theme.yellow("  Nota: recuerda usar /corneta spotify vincular en el juego.")
+                        );
+                    }
+                    let cfg = AppConfig {
+                        server_url,
+                        name: device,
+                        token: tok,
+                        engine: String::new(),
+                        soloist_key_configured: false,
+                        soloist_etag: String::new(),
+                        soloist_content_length: 0,
+                        soloist_version: String::new(),
+                    };
+                    save_config(cfg_path, &cfg);
+                    logger.log("Token configurado correctamente.");
+                    thread::sleep(Duration::from_millis(1200));
+                    return Some(cfg);
+                }
+                TokenCheck::Offline => {
+                    println!(
+                        "  {} {}",
+                        theme.yellow("!"),
+                        "El servidor de Minecraft no respondió ahora, guardaré tu token igual."
+                    );
+                    let cfg = AppConfig {
+                        server_url,
+                        name: "Mi Corneta Uneflix".to_string(),
+                        token: tok,
+                        engine: String::new(),
+                        soloist_key_configured: false,
+                        soloist_etag: String::new(),
+                        soloist_content_length: 0,
+                        soloist_version: String::new(),
+                    };
+                    save_config(cfg_path, &cfg);
+                    thread::sleep(Duration::from_millis(1200));
+                    return Some(cfg);
+                }
+                TokenCheck::Invalid => {
+                    println!(
+                        "  {} {}",
+                        theme.red("✗"),
+                        "Ese texto no es un token válido. Copia de nuevo el de /corneta spotify token."
+                    );
+                    println!();
+                }
+            }
+        } else {
+            if ansi_enabled {
+                print!(
+                    "\r  {} {} ",
+                    theme.green(&spinner[tick % spinner.len()].to_string()),
+                    theme.gray("Esperando que copies tu token en Minecraft...")
+                );
+                let _ = io::stdout().flush();
+            } else if tick == 0 {
+                println!("  Esperando que copies tu token en Minecraft...");
+            }
+            tick = tick.wrapping_add(1);
+        }
+
+        thread::sleep(Duration::from_millis(450));
     }
 }
 
-fn setup_soloist_api_key(exe_dir: &Path, soloist_bin: &Path, soloist_data_dir: &Path) -> bool {
-    let _ = fs::create_dir_all(soloist_data_dir);
-
-    println!("================================================================");
-    println!("  Configurar API Key de Spotify Soloist (solo 1 vez)");
-    println!("================================================================");
-    println!("  Consigue tu clave en: {}", SPOTIFY_DEV_URL);
-    println!("  (Seccion: Spotify Soloist API Key)");
-    println!();
-
-    let ans = prompt("  Abrir developer.spotify.com en tu navegador? (s/N): ");
-    if matches!(ans.to_lowercase().as_str(), "s" | "si" | "y" | "yes") {
-        open_url_in_browser(SPOTIFY_DEV_URL);
-    }
-
-    let api_key = prompt("  Pega tu API Key de Soloist (o Enter para leer portapapeles): ");
-    let final_key = if api_key.is_empty() {
-        read_windows_clipboard().unwrap_or_default()
+// --- PASO 2: AUTO-VERIFICACIÓN, AUTO-ACTUALIZACIÓN Y DESCARGA ATÓMICA DE SOLOIST.EXE ---
+#[allow(clippy::too_many_arguments)]
+fn ensure_soloist_up_to_date(
+    exe_dir: &Path,
+    soloist_bin: &Path,
+    cfg_path: &Path,
+    cfg: &mut AppConfig,
+    force_update: bool,
+    theme: &Theme,
+    logger: &AppLogger,
+    ansi_enabled: bool,
+) -> bool {
+    // 1. Verificar si existe localmente y si corre bien
+    let local_valid = soloist_bin.exists()
+        && fs::metadata(soloist_bin)
+            .map(|m| m.len() >= MIN_SOLOIST_BYTES)
+            .unwrap_or(false);
+    let local_ver_str = if local_valid {
+        probe_soloist_version(soloist_bin, logger)
     } else {
-        api_key
+        None
     };
-    let final_key = final_key.trim().to_string();
-    if final_key.is_empty() {
-        println!("[AVISO] No ingresaste ninguna API Key.");
-        return false;
+    let local_ver_tuple = local_ver_str.as_deref().and_then(parse_soloist_semver);
+    let too_old = local_ver_tuple
+        .map(|v| v < MIN_SOLOIST_VERSION)
+        .unwrap_or(local_valid); // Si existe pero no responde --version, está roto o muy viejo
+
+    // 2. Consultar metadatos en Spotify CDN (HEAD rápido, 0 bytes descargados)
+    let remote = fetch_remote_soloist_meta(logger);
+
+    let (need_download, reason) = if !local_valid {
+        (true, "Descargando componente oficial de Spotify (solo 1 vez)")
+    } else if force_update {
+        (true, "Actualizando Spotify Soloist a la versión más reciente")
+    } else if local_ver_str.is_none() {
+        (true, "Reparando soloist.exe (el archivo actual estaba dañado)")
+    } else if too_old {
+        (
+            true,
+            "Tu versión de soloist.exe es antigua — actualizando automáticamente",
+        )
+    } else if let Some(ref rem) = remote {
+        if !cfg.soloist_etag.is_empty() && !rem.etag.is_empty() {
+            if rem.etag != cfg.soloist_etag {
+                (
+                    true,
+                    "¡Hay una versión nueva de Spotify Soloist! Actualizando...",
+                )
+            } else {
+                (false, "")
+            }
+        } else if cfg.soloist_content_length > 0 && rem.content_length > 0 {
+            if rem.content_length != cfg.soloist_content_length {
+                (
+                    true,
+                    "¡Hay una versión nueva de Spotify Soloist! Actualizando...",
+                )
+            } else {
+                (false, "")
+            }
+        } else {
+            // Primera vez que este CornetaSpotify revisa un soloist.exe ya instalado:
+            // comparar fecha del CDN contra fecha del archivo local (+1 día de margen).
+            let local_mtime = fs::metadata(soloist_bin)
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            if let Some(rem_ts) = rem.last_modified_unix {
+                if local_mtime > 0 && rem_ts > local_mtime.saturating_add(86_400) {
+                    (
+                        true,
+                        "¡Hay una versión nueva de Spotify Soloist! Actualizando...",
+                    )
+                } else {
+                    (false, "")
+                }
+            } else {
+                (false, "")
+            }
+        }
+    } else {
+        (false, "")
+    };
+
+    if !need_download {
+        // Guardar versión y ETag actual para futuras comparaciones
+        let mut changed = false;
+        if let Some(v) = local_ver_str.as_deref() {
+            let short = short_soloist_version(v);
+            if cfg.soloist_version != short {
+                cfg.soloist_version = short;
+                changed = true;
+            }
+        }
+        if let Some(rem) = remote {
+            if !rem.etag.is_empty() && cfg.soloist_etag != rem.etag {
+                cfg.soloist_etag = rem.etag;
+                changed = true;
+            }
+            if rem.content_length > 0 && cfg.soloist_content_length != rem.content_length {
+                cfg.soloist_content_length = rem.content_length;
+                changed = true;
+            }
+        }
+        if changed {
+            save_config(cfg_path, cfg);
+        }
+        return true;
     }
 
-    let mut child = match Command::new(soloist_bin)
-        .current_dir(exe_dir)
-        .args(["setup-api-key", "--data-dir", "soloist_data"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit())
-        .spawn()
+    // 3. Descargar, verificar y reemplazar de forma atómica (sin borrar el bueno hasta verificar el nuevo)
+    if auto_download_and_replace_soloist(
+        exe_dir,
+        soloist_bin,
+        reason,
+        local_valid,
+        theme,
+        logger,
+        ansi_enabled,
+    ) {
+        if let Some(v) = probe_soloist_version(soloist_bin, logger) {
+            cfg.soloist_version = short_soloist_version(&v);
+        }
+        if let Some(rem) = remote {
+            cfg.soloist_etag = rem.etag;
+            cfg.soloist_content_length = rem.content_length;
+        }
+        save_config(cfg_path, cfg);
+        return true;
+    }
+
+    // Si falló la actualización pero el binario local es válido y compatible (>= 2.1.0), seguir usándolo
+    if local_valid && local_ver_str.is_some() && !too_old {
+        println!(
+            "  {}",
+            theme.yellow("Seguiré usando tu versión actual de soloist.exe por ahora.")
+        );
+        logger.log("Fallo actualizando soloist.exe; se continúa con la versión local válida.");
+        thread::sleep(Duration::from_millis(1200));
+        return true;
+    }
+
+    false
+}
+
+fn fetch_remote_soloist_meta(logger: &AppLogger) -> Option<RemoteSoloistMeta> {
+    match ureq::head(SOLOIST_DOWNLOAD_URL)
+        .timeout(Duration::from_secs(6))
+        .call()
     {
+        Ok(resp) => {
+            let etag = resp
+                .header("etag")
+                .unwrap_or("")
+                .trim()
+                .trim_matches('"')
+                .to_string();
+            let content_length = resp
+                .header("content-length")
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .unwrap_or(0);
+            let last_modified_unix = resp
+                .header("last-modified")
+                .and_then(parse_http_date_unix);
+            logger.log(&format!(
+                "Check Soloist CDN: etag='{}' size={} lm={:?}",
+                etag, content_length, last_modified_unix
+            ));
+            Some(RemoteSoloistMeta {
+                etag,
+                content_length,
+                last_modified_unix,
+            })
+        }
+        Err(e) => {
+            logger.log(&format!("No se pudo consultar actualización de Soloist: {}", e));
+            None
+        }
+    }
+}
+
+fn parse_http_date_unix(s: &str) -> Option<u64> {
+    // Formato RFC 1123: "Fri, 25 Dec 2026 18:25:07 GMT"
+    let parts: Vec<&str> = s.split_whitespace().collect();
+    if parts.len() < 5 {
+        return None;
+    }
+    let day: i64 = parts[1].parse().ok()?;
+    let month: i64 = match parts[2].to_ascii_lowercase().as_str() {
+        "jan" => 1,
+        "feb" => 2,
+        "mar" => 3,
+        "apr" => 4,
+        "may" => 5,
+        "jun" => 6,
+        "jul" => 7,
+        "aug" => 8,
+        "sep" => 9,
+        "oct" => 10,
+        "nov" => 11,
+        "dec" => 12,
+        _ => return None,
+    };
+    let year: i64 = parts[3].parse().ok()?;
+    let time_parts: Vec<&str> = parts[4].split(':').collect();
+    if time_parts.len() != 3 {
+        return None;
+    }
+    let hour: i64 = time_parts[0].parse().ok()?;
+    let min: i64 = time_parts[1].parse().ok()?;
+    let sec: i64 = time_parts[2].parse().ok()?;
+    if year < 1970 || !(1..=31).contains(&day) || hour > 23 || min > 59 || sec > 60 {
+        return None;
+    }
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let m = month + if month > 2 { -3 } else { 9 };
+    let doy = (153 * m + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    let secs = days * 86_400 + hour * 3_600 + min * 60 + sec;
+    if secs < 0 {
+        None
+    } else {
+        Some(secs as u64)
+    }
+}
+
+fn probe_soloist_version(soloist_bin: &Path, logger: &AppLogger) -> Option<String> {
+    let mut cmd = Command::new(soloist_bin);
+    cmd.arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    hide_window(&mut cmd);
+    let out = cmd.output().ok()?;
+    if !out.status.success() {
+        logger.log(&format!("soloist.exe --version falló con {}", out.status));
+        return None;
+    }
+    let line = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if line.is_empty() {
+        return None;
+    }
+    logger.log(&format!("Versión local de Soloist: {}", line));
+    Some(line)
+}
+
+fn parse_soloist_semver(version_line: &str) -> Option<(u32, u32, u32)> {
+    // Ej: "soloist 2.1.1.16 build 1798221707 (20261225) ..."
+    let token = version_line
+        .split_whitespace()
+        .find(|tok| tok.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false))?;
+    let mut nums = token.split('.').map(|p| p.parse::<u32>().ok());
+    let major = nums.next()??;
+    let minor = nums.next().flatten().unwrap_or(0);
+    let patch = nums.next().flatten().unwrap_or(0);
+    Some((major, minor, patch))
+}
+
+fn short_soloist_version(version_line: &str) -> String {
+    if let Some((maj, min, pat)) = parse_soloist_semver(version_line) {
+        format!("v{}.{}.{}", maj, min, pat)
+    } else {
+        String::new()
+    }
+}
+
+fn auto_download_and_replace_soloist(
+    exe_dir: &Path,
+    soloist_bin: &Path,
+    subtitle: &str,
+    replacing_existing: bool,
+    theme: &Theme,
+    logger: &AppLogger,
+    ansi_enabled: bool,
+) -> bool {
+    print_header(
+        theme,
+        ansi_enabled,
+        "Paso 2 de 3 • Preparando Spotify oficial",
+        subtitle,
+    );
+    println!(
+        "  {}",
+        theme.gray("Tamaño aproximado: 10 MB. Tu sesión y API Key NO se borran.")
+    );
+    println!();
+
+    // Cerrar cualquier soloist.exe antiguo de esta misma carpeta antes de reemplazar el archivo
+    stop_local_soloist_processes(exe_dir, logger);
+
+    let exe_dir_str = exe_dir.to_string_lossy().replace('\'', "''");
+    let script = format!(
+        "$ErrorActionPreference = 'Stop'\n\
+         [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12\n\
+         $dest = '{dest}'\n\
+         $target = Join-Path $dest 'soloist.exe'\n\
+         $backup = Join-Path $dest 'soloist.exe.old'\n\
+         $zip = Join-Path $env:TEMP ('corneta_soloist_' + [guid]::NewGuid().ToString('N') + '.zip')\n\
+         $tmp = Join-Path $env:TEMP ('corneta_soloist_' + [guid]::NewGuid().ToString('N'))\n\
+         try {{\n\
+           $downloaded = $false\n\
+           for ($try = 1; $try -le 2 -and -not $downloaded; $try++) {{\n\
+             try {{\n\
+               Invoke-WebRequest -Uri '{url}' -OutFile $zip -UseBasicParsing -TimeoutSec 90\n\
+               $downloaded = $true\n\
+             }} catch {{\n\
+               if ($try -eq 2) {{ throw }}\n\
+               Start-Sleep -Seconds 2\n\
+             }}\n\
+           }}\n\
+           if ((Get-Item $zip).Length -lt 500000) {{ throw 'El archivo descargado está incompleto.' }}\n\
+           Expand-Archive -Path $zip -DestinationPath $tmp -Force\n\
+           $exe = Get-ChildItem -Path $tmp -Recurse -Filter 'soloist.exe' | Select-Object -First 1\n\
+           if (-not $exe) {{ throw 'No se encontró soloist.exe dentro del archivo.' }}\n\
+           if ($exe.Length -lt 1000000) {{ throw 'soloist.exe descargado es inválido o muy pequeño.' }}\n\
+           $verOut = & $exe.FullName --version 2>&1\n\
+           if ($LASTEXITCODE -ne 0) {{ throw 'El nuevo soloist.exe no pudo ejecutarse.' }}\n\
+           if (Test-Path $backup) {{\n\
+             Set-ItemProperty -Path $backup -Name IsReadOnly -Value $false -ErrorAction SilentlyContinue\n\
+             Remove-Item -Path $backup -Force -ErrorAction SilentlyContinue\n\
+           }}\n\
+           $hadOld = Test-Path $target\n\
+           if ($hadOld) {{\n\
+             Set-ItemProperty -Path $target -Name IsReadOnly -Value $false -ErrorAction SilentlyContinue\n\
+             Move-Item -Path $target -Destination $backup -Force\n\
+           }}\n\
+           try {{\n\
+             Copy-Item -Path $exe.FullName -Destination $target -Force\n\
+             Set-ItemProperty -Path $target -Name IsReadOnly -Value $false -ErrorAction SilentlyContinue\n\
+           }} catch {{\n\
+             if ($hadOld -and (Test-Path $backup)) {{ Move-Item -Path $backup -Destination $target -Force -ErrorAction SilentlyContinue }}\n\
+             throw\n\
+           }}\n\
+           if (Test-Path $backup) {{ Remove-Item -Path $backup -Force -ErrorAction SilentlyContinue }}\n\
+           $lic = Get-ChildItem -Path $tmp -Recurse -Filter 'THIRD_PARTY_LICENSES.txt' | Select-Object -First 1\n\
+           if ($lic) {{ Copy-Item -Path $lic.FullName -Destination (Join-Path $dest 'THIRD_PARTY_LICENSES.txt') -Force -ErrorAction SilentlyContinue }}\n\
+           $chg = Get-ChildItem -Path $tmp -Recurse -Filter 'CHANGELOG.md' | Select-Object -First 1\n\
+           if ($chg) {{ Copy-Item -Path $chg.FullName -Destination (Join-Path $dest 'CHANGELOG.md') -Force -ErrorAction SilentlyContinue }}\n\
+         }} finally {{\n\
+           if (Test-Path $zip) {{ Remove-Item -Path $zip -Force -ErrorAction SilentlyContinue }}\n\
+           if (Test-Path $tmp) {{ Remove-Item -Path $tmp -Recurse -Force -ErrorAction SilentlyContinue }}\n\
+         }}",
+        dest = exe_dir_str,
+        url = SOLOIST_DOWNLOAD_URL
+    );
+
+    let mut cmd = Command::new("powershell");
+    cmd.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &script])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    hide_window(&mut cmd);
+
+    let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
-            println!("[ERROR] No se pudo ejecutar soloist.exe: {}", e);
+            logger.log(&format!("No se pudo lanzar PowerShell para descargar soloist: {}", e));
             return false;
         }
     };
 
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = writeln!(stdin, "{}", final_key);
-        let _ = stdin.flush();
+    let spinner = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+    let mut tick: usize = 0;
+    let label = if replacing_existing {
+        "Reemplazando versión antigua por la más reciente..."
+    } else {
+        "Descargando e instalando soloist.exe desde Spotify..."
+    };
+
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break Ok(st),
+            Ok(None) => {
+                if ansi_enabled {
+                    print!(
+                        "\r  {} {} ",
+                        theme.green(&spinner[tick % spinner.len()].to_string()),
+                        theme.cyan(label)
+                    );
+                    let _ = io::stdout().flush();
+                } else if tick == 0 {
+                    println!("  {}", label);
+                }
+                tick = tick.wrapping_add(1);
+                thread::sleep(Duration::from_millis(160));
+            }
+            Err(e) => break Err(e),
+        }
+    };
+
+    clear_current_line(ansi_enabled);
+
+    if let Some(stderr) = child.stderr.take() {
+        let mut s = String::new();
+        let _ = io::Read::read_to_string(&mut BufReader::new(stderr), &mut s);
+        if !s.trim().is_empty() {
+            logger.log(&format!("Soloist update stderr: {}", s.trim()));
+        }
     }
 
-    match child.wait() {
-        Ok(status) if status.success() => {
-            println!("[OK] API Key guardada correctamente en soloist_data/");
+    match status {
+        Ok(st) if st.success() && soloist_bin.exists() => {
+            println!(
+                "  {} {}",
+                theme.bold_green("✓"),
+                theme.bold_white(if replacing_existing {
+                    "Spotify Soloist actualizado correctamente."
+                } else {
+                    "Componente oficial de Spotify instalado."
+                })
+            );
+            logger.log("soloist.exe descargado/actualizado correctamente.");
+            thread::sleep(Duration::from_millis(900));
             true
         }
-        Ok(status) => {
-            println!("[ERROR] soloist.exe setup-api-key termino con {}.", status);
-            false
-        }
-        Err(e) => {
-            println!("[ERROR] Fallo esperando soloist.exe: {}", e);
+        _ => {
+            println!(
+                "  {} {}",
+                theme.red("✗"),
+                "No pude descargar soloist.exe automáticamente (revisa tu internet o antivirus)."
+            );
             false
         }
     }
 }
 
-// --- MODO SOLOIST OFICIAL (bocina real 100% compatible con cuentas nuevas) ---
+fn show_soloist_manual_help(theme: &Theme, ansi_enabled: bool, stdin_hub: &mut StdinHub) {
+    print_header(
+        theme,
+        ansi_enabled,
+        "Descarga manual necesaria",
+        "Solo tomará 1 minuto la primera vez",
+    );
+    println!(
+        "  {} Descarga el archivo oficial de Spotify:",
+        theme.bold_green("1.")
+    );
+    println!("     {}", theme.cyan(SOLOIST_DOWNLOAD_URL));
+    println!(
+        "  {} Extrae {} dentro de esta misma carpeta.",
+        theme.bold_green("2."),
+        theme.bold_white("soloist.exe")
+    );
+    println!(
+        "  {} Vuelve a abrir {}.",
+        theme.bold_green("3."),
+        theme.bold_white("CornetaSpotify.exe")
+    );
+    println!();
+    let ans = prompt_with_hub(
+        stdin_hub,
+        "  ¿Abrir la descarga en tu navegador ahora? (Enter = Sí, n = No): ",
+    );
+    if !is_no(&ans) {
+        open_url_in_browser(SOLOIST_DOWNLOAD_URL);
+    }
+}
+
+// --- PASO 3: AUTO-APERTURA + AUTO-DETECCIÓN DE SOLOIST API KEY ---
+#[allow(clippy::too_many_arguments)]
+fn setup_soloist_api_key(
+    exe_dir: &Path,
+    soloist_bin: &Path,
+    soloist_data_dir: &Path,
+    mc_token: &str,
+    theme: &Theme,
+    logger: &AppLogger,
+    ansi_enabled: bool,
+    stdin_hub: &mut StdinHub,
+) -> bool {
+    let _ = fs::create_dir_all(soloist_data_dir);
+
+    print_header(
+        theme,
+        ansi_enabled,
+        "Paso 3 de 3 • Tu clave personal de Spotify",
+        "Se abre la página oficial automáticamente (solo 1 vez)",
+    );
+
+    println!(
+        "  {} Se abrirá tu navegador en Spotify Developers.",
+        theme.bold_green("1.")
+    );
+    println!(
+        "  {} Inicia sesión (pide Spotify Premium solo esta vez).",
+        theme.bold_green("2.")
+    );
+    println!(
+        "  {} Crea/genera tu {} y cópiala.",
+        theme.bold_green("3."),
+        theme.bold_white("Spotify Soloist API Key")
+    );
+    println!();
+    println!(
+        "  {}",
+        theme.cyan(&format!("Página: {}", SPOTIFY_SOLOIST_KEY_URL))
+    );
+    println!(
+        "  {}",
+        theme.gray("En cuanto la copies, la guardaré automáticamente.")
+    );
+    println!(
+        "  {}",
+        theme.gray("(También puedes pegarla aquí y pulsar Enter.)")
+    );
+    println!();
+
+    open_url_in_browser(SPOTIFY_SOLOIST_KEY_URL);
+    logger.log("Abierta página oficial de Spotify Soloist API Key.");
+
+    let rx = stdin_hub.receiver();
+    // Ignorar lo que ya estaba en el portapapeles (por ejemplo el token de Minecraft del paso 1)
+    let mut last_seen = read_clipboard().unwrap_or_default();
+    let spinner = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+    let mut tick: usize = 0;
+
+    loop {
+        let mut candidate: Option<String> = None;
+
+        if let Ok(typed) = rx.try_recv() {
+            let clean = typed.trim().to_string();
+            if !clean.is_empty() {
+                candidate = Some(clean);
+            }
+        } else if let Some(clip) = read_clipboard() {
+            if clip != last_seen {
+                last_seen = clip.clone();
+                let clean = clip.trim().to_string();
+                if looks_like_soloist_api_key(&clean, mc_token) {
+                    candidate = Some(clean);
+                }
+            }
+        }
+
+        if let Some(key) = candidate {
+            clear_current_line(ansi_enabled);
+            println!("  {}", theme.cyan("Guardando y verificando tu clave de Spotify..."));
+            match run_soloist_setup_key(exe_dir, soloist_bin, &key, logger) {
+                Ok(()) => {
+                    println!(
+                        "  {} {}",
+                        theme.bold_green("✓"),
+                        theme.bold_white("¡Clave guardada! Ya no tendrás que hacer esto otra vez.")
+                    );
+                    logger.log("Soloist API Key configurada correctamente.");
+                    thread::sleep(Duration::from_millis(1200));
+                    return true;
+                }
+                Err(msg) => {
+                    println!("  {} {}", theme.red("✗"), msg);
+                    println!(
+                        "  {}",
+                        theme.gray("Copia la clave correcta desde Spotify Developers o pégala abajo.")
+                    );
+                    println!();
+                }
+            }
+        } else {
+            if ansi_enabled {
+                print!(
+                    "\r  {} {} ",
+                    theme.green(&spinner[tick % spinner.len()].to_string()),
+                    theme.gray("Esperando que copies tu API Key de Spotify...")
+                );
+                let _ = io::stdout().flush();
+            } else if tick == 0 {
+                println!("  Esperando que copies tu API Key de Spotify...");
+            }
+            tick = tick.wrapping_add(1);
+        }
+
+        thread::sleep(Duration::from_millis(450));
+    }
+}
+
+fn run_soloist_setup_key(
+    exe_dir: &Path,
+    soloist_bin: &Path,
+    api_key: &str,
+    logger: &AppLogger,
+) -> Result<(), String> {
+    let mut cmd = Command::new(soloist_bin);
+    cmd.current_dir(exe_dir)
+        .args(["setup-api-key", "--data-dir", "soloist_data"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    hide_window(&mut cmd);
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("No se pudo ejecutar soloist.exe: {}", e))?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = writeln!(stdin, "{}", api_key.trim());
+        let _ = stdin.flush();
+    }
+
+    let output = child
+        .wait_with_output()
+        .map_err(|e| format!("Error esperando a soloist.exe: {}", e))?;
+
+    let out_txt = String::from_utf8_lossy(&output.stdout);
+    let err_txt = String::from_utf8_lossy(&output.stderr);
+    if !out_txt.trim().is_empty() {
+        logger.log(&format!("setup-api-key stdout: {}", out_txt.trim()));
+    }
+    if !err_txt.trim().is_empty() {
+        logger.log(&format!("setup-api-key stderr: {}", err_txt.trim()));
+    }
+
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err("Spotify no aceptó esa clave. Revisa que copiaste la API Key completa.".to_string())
+    }
+}
+
+// --- MODO SOLOIST OFICIAL + DASHBOARD BONITO + AUTO-MUTE ---
+enum SoloistExit {
+    Normal,
+    MaybeInvalidKey,
+    TokenRevoked,
+    MissingBinary,
+    Crashed { ran_secs: u64 },
+}
+
 fn run_soloist_speaker(
     exe_dir: &Path,
     soloist_bin: &Path,
     soloist_data_dir: &Path,
     cfg: &AppConfig,
-) {
+    logger: &AppLogger,
+    ansi_enabled: bool,
+    no_mute: bool,
+) -> SoloistExit {
     let _ = fs::create_dir_all(soloist_data_dir);
     let _ = fs::remove_file(soloist_data_dir.join("ws.addr"));
     let _ = fs::remove_file(soloist_data_dir.join("ws.port"));
 
-    println!();
-    check_mcserver(&cfg.server_url);
+    let ui = Arc::new(Mutex::new(DashboardState::new(
+        cfg.name.clone(),
+        cfg.soloist_version.clone(),
+        ansi_enabled,
+    )));
+    if let Ok(s) = ui.lock() {
+        render_dashboard(&s, ansi_enabled);
+    }
 
-    let mut child = match Command::new(soloist_bin)
-        .current_dir(exe_dir)
+    // Comprobar servidor de Minecraft en segundo plano sin bloquear el arranque
+    {
+        let ui_srv = Arc::clone(&ui);
+        let srv_url = cfg.server_url.clone();
+        let log_srv = logger.clone();
+        thread::spawn(move || {
+            let ok = check_mcserver_quiet(&srv_url, &log_srv);
+            if let Ok(mut s) = ui_srv.lock() {
+                s.server = if ok {
+                    ServerState::Online
+                } else {
+                    ServerState::Offline
+                };
+                if !ok {
+                    s.notice = Some(
+                        "El servidor de Minecraft no respondió (revisa si está encendido)."
+                            .to_string(),
+                    );
+                }
+                render_dashboard(&s, ansi_enabled);
+            }
+        });
+    }
+
+    if !soloist_bin.exists() {
+        return SoloistExit::MissingBinary;
+    }
+
+    let mut cmd = Command::new(soloist_bin);
+    cmd.current_dir(exe_dir)
         .args([
             "--data-dir",
             "soloist_data",
             "--device-name",
             &cfg.name,
+            "--integrator-name",
+            "CornetaSpotify",
             "--ws",
             "127.0.0.1:0",
             "--volume-passthrough",
         ])
-        .stdin(Stdio::inherit())
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit())
-        .spawn()
-    {
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    hide_window(&mut cmd);
+
+    let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
-            println!("[ERROR] No se pudo iniciar soloist.exe: {}", e);
+            logger.log(&format!("No se pudo iniciar soloist.exe: {}", e));
+            if !soloist_bin.exists() {
+                return SoloistExit::MissingBinary;
+            }
+            if let Ok(mut s) = ui.lock() {
+                s.notice = Some(format!("No pude iniciar soloist.exe: {}", e));
+                render_dashboard(&s, ansi_enabled);
+            }
+            return SoloistExit::Crashed { ran_secs: 0 };
+        }
+    };
+
+    let soloist_pid = child.id();
+    logger.log(&format!(
+        "soloist.exe iniciado (PID {}) para dispositivo '{}'.",
+        soloist_pid, cfg.name
+    ));
+
+    let maybe_invalid_key = Arc::new(Mutex::new(false));
+    let token_revoked = Arc::new(Mutex::new(false));
+    if let Some(stdout) = child.stdout.take() {
+        let log_out = logger.clone();
+        let key_flag = Arc::clone(&maybe_invalid_key);
+        thread::spawn(move || {
+            let reader = BufReader::new(stdout);
+            for line in reader.lines().map_while(Result::ok) {
+                if looks_like_invalid_key_log(&line) {
+                    if let Ok(mut f) = key_flag.lock() {
+                        *f = true;
+                    }
+                }
+                log_out.log(&format!("[soloist] {}", line));
+            }
+        });
+    }
+    if let Some(stderr) = child.stderr.take() {
+        let log_err = logger.clone();
+        let key_flag = Arc::clone(&maybe_invalid_key);
+        thread::spawn(move || {
+            let reader = BufReader::new(stderr);
+            for line in reader.lines().map_while(Result::ok) {
+                if looks_like_invalid_key_log(&line) {
+                    if let Ok(mut f) = key_flag.lock() {
+                        *f = true;
+                    }
+                }
+                log_err.log(&format!("[soloist] {}", line));
+            }
+        });
+    }
+
+    // Silenciar automáticamente soloist.exe en el Mezclador de volumen de Windows
+    let stop_flag = Arc::new(Mutex::new(false));
+    if no_mute {
+        logger.log("Auto-mute desactivado por --no-mute.");
+        if let Ok(mut s) = ui.lock() {
+            s.mute = MuteState::ManualNeeded;
+            render_dashboard(&s, ansi_enabled);
+        }
+    } else {
+        let ui_mute = Arc::clone(&ui);
+        let log_mute = logger.clone();
+        let stop_mute = Arc::clone(&stop_flag);
+        thread::spawn(move || {
+            run_windows_auto_mute_watcher(soloist_pid, ui_mute, log_mute, stop_mute, ansi_enabled);
+        });
+    }
+
+    // Puente WebSocket hacia MCServerHost
+    {
+        let data_dir_bg = soloist_data_dir.to_path_buf();
+        let srv_bg = cfg.server_url.clone();
+        let tok_bg = cfg.token.clone();
+        let ui_ws = Arc::clone(&ui);
+        let log_ws = logger.clone();
+        let stop_ws = Arc::clone(&stop_flag);
+        let revoked_ws = Arc::clone(&token_revoked);
+        thread::spawn(move || {
+            soloist_ws_bridge(
+                data_dir_bg,
+                srv_bg,
+                tok_bg,
+                ui_ws,
+                log_ws,
+                stop_ws,
+                revoked_ws,
+                ansi_enabled,
+            );
+        });
+    }
+
+    let started = Instant::now();
+    let exit_status = loop {
+        if token_revoked.lock().map(|v| *v).unwrap_or(false) {
+            let _ = child.kill();
+            let _ = child.wait();
+            if let Ok(mut f) = stop_flag.lock() {
+                *f = true;
+            }
+            return SoloistExit::TokenRevoked;
+        }
+        match child.try_wait() {
+            Ok(Some(st)) => break Ok(st),
+            Ok(None) => thread::sleep(Duration::from_millis(350)),
+            Err(e) => break Err(e),
+        }
+    };
+
+    if let Ok(mut f) = stop_flag.lock() {
+        *f = true;
+    }
+
+    match exit_status {
+        Ok(st) => {
+            let ran_secs = started.elapsed().as_secs();
+            logger.log(&format!("soloist.exe terminó con estado {} tras {}s.", st, ran_secs));
+            let flagged = maybe_invalid_key.lock().map(|v| *v).unwrap_or(false);
+            if !soloist_bin.exists() {
+                return SoloistExit::MissingBinary;
+            }
+            if !st.success() && flagged {
+                return SoloistExit::MaybeInvalidKey;
+            }
+            if !st.success() {
+                if ran_secs < 10 {
+                    return SoloistExit::MaybeInvalidKey;
+                }
+                return SoloistExit::Crashed { ran_secs };
+            }
+        }
+        Err(e) => logger.log(&format!("Error esperando a soloist.exe: {}", e)),
+    }
+
+    SoloistExit::Normal
+}
+
+fn looks_like_invalid_key_log(line: &str) -> bool {
+    let low = line.to_lowercase();
+    low.contains("invalid api key")
+        || low.contains("api key is invalid")
+        || low.contains("api key rejected")
+        || low.contains("unauthorized")
+        || (low.contains("api-key") && low.contains("error"))
+}
+
+// --- AUTO-MUTE WASAPI EN WINDOWS (manteniendo volumen passthrough en Spotify) ---
+#[cfg(windows)]
+fn run_windows_auto_mute_watcher(
+    target_pid: u32,
+    ui: Arc<Mutex<DashboardState>>,
+    logger: AppLogger,
+    stop_flag: Arc<Mutex<bool>>,
+    ansi_enabled: bool,
+) {
+    let script = format!(
+        r#"
+$ErrorActionPreference = 'SilentlyContinue'
+$targetPid = [uint32]{pid}
+$src = @'
+using System;
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+
+public static class CornetaAudioMute {{
+    [ComImport, Guid("BCDE0395-E52F-467C-8E3D-C4579291692E")]
+    private class MMDeviceEnumerator {{}}
+
+    [Guid("A95664D2-9614-4F35-A746-DE8DB63617E6"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IMMDeviceEnumerator {{
+        int NotImpl1();
+        [PreserveSig]
+        int GetDefaultAudioEndpoint(int dataFlow, int role, out IMMDevice ppDevice);
+    }}
+
+    [Guid("D666063F-1587-4E43-81F1-B948E807363F"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IMMDevice {{
+        [PreserveSig]
+        int Activate(ref Guid iid, int dwClsCtx, IntPtr pActivationParams, [MarshalAs(UnmanagedType.IUnknown)] out object ppInterface);
+    }}
+
+    [Guid("77AA99A0-1BD6-484F-8BC7-2C654C9A9B6F"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IAudioSessionManager2 {{
+        int NotImpl1();
+        int NotImpl2();
+        [PreserveSig]
+        int GetSessionEnumerator(out IAudioSessionEnumerator SessionEnum);
+    }}
+
+    [Guid("E2F5BB11-0570-40CA-ACDD-3AA01277DEE8"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IAudioSessionEnumerator {{
+        [PreserveSig]
+        int GetCount(out int SessionCount);
+        [PreserveSig]
+        int GetSession(int SessionCount, out IAudioSessionControl2 Session);
+    }}
+
+    [Guid("bfb7ff88-7239-4fc9-8fa2-07c950be9c6d"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IAudioSessionControl2 {{
+        int GetState();
+        int GetDisplayName();
+        int SetDisplayName();
+        int GetIconPath();
+        int SetIconPath();
+        int GetGroupingParam();
+        int SetGroupingParam();
+        int RegisterAudioSessionNotification();
+        int UnregisterAudioSessionNotification();
+        int GetSessionIdentifier();
+        int GetSessionInstanceIdentifier();
+        [PreserveSig]
+        int GetProcessId(out uint pRetVal);
+    }}
+
+    [Guid("87CE5498-68D6-44E5-9215-6DA47EF883D8"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface ISimpleAudioVolume {{
+        [PreserveSig]
+        int SetMasterVolume(float fLevel, ref Guid EventContext);
+        [PreserveSig]
+        int GetMasterVolume(out float pfLevel);
+        [PreserveSig]
+        int SetMute(bool bMute, ref Guid EventContext);
+        [PreserveSig]
+        int GetMute(out bool pbMute);
+    }}
+
+    public static string EnsureMuted(uint targetPid) {{
+        IMMDeviceEnumerator enumerator = (IMMDeviceEnumerator)(new MMDeviceEnumerator());
+        IMMDevice device;
+        int hr = enumerator.GetDefaultAudioEndpoint(0, 1, out device);
+        if (hr != 0 || device == null) return "ERR_DEV";
+        Guid iid = typeof(IAudioSessionManager2).GUID;
+        object obj;
+        hr = device.Activate(ref iid, 23, IntPtr.Zero, out obj);
+        if (hr != 0 || obj == null) return "ERR_MGR";
+        IAudioSessionManager2 mgr = (IAudioSessionManager2)obj;
+        IAudioSessionEnumerator sessions;
+        hr = mgr.GetSessionEnumerator(out sessions);
+        if (hr != 0 || sessions == null) return "ERR_ENUM";
+        int count;
+        sessions.GetCount(out count);
+        bool found = false;
+        Guid empty = Guid.Empty;
+        for (int i = 0; i < count; i++) {{
+            IAudioSessionControl2 ctrl;
+            if (sessions.GetSession(i, out ctrl) == 0 && ctrl != null) {{
+                uint pid = 0;
+                if (ctrl.GetProcessId(out pid) == 0 && pid > 0) {{
+                    bool match = (pid == targetPid);
+                    if (!match) {{
+                        try {{
+                            string pn = Process.GetProcessById((int)pid).ProcessName;
+                            if (string.Equals(pn, "soloist", StringComparison.OrdinalIgnoreCase)) {{
+                                match = true;
+                            }}
+                        }} catch {{}}
+                    }}
+                    if (match) {{
+                        found = true;
+                        ISimpleAudioVolume vol = ctrl as ISimpleAudioVolume;
+                        if (vol != null) {{
+                            bool isMuted = false;
+                            vol.GetMute(out isMuted);
+                            if (!isMuted) {{
+                                vol.SetMute(true, ref empty);
+                            }}
+                        }}
+                    }}
+                }}
+            }}
+        }}
+        return found ? "MUTED" : "WAITING";
+    }}
+}}
+'@
+Add-Type -TypeDefinition $src -Language CSharp | Out-Null
+$last = ""
+$loops = 0
+while ($true) {{
+    if (-not (Get-Process -Id $targetPid -ErrorAction SilentlyContinue)) {{
+        break
+    }}
+    $res = [CornetaAudioMute]::EnsureMuted($targetPid)
+    if ($res -ne $last) {{
+        Write-Output $res
+        [Console]::Out.Flush()
+        $last = $res
+    }}
+    $loops++
+    if ($loops -lt 30) {{
+        Start-Sleep -Milliseconds 1000
+    }} else {{
+        Start-Sleep -Milliseconds 2500
+    }}
+}}
+"#,
+        pid = target_pid
+    );
+
+    let mut cmd = Command::new("powershell");
+    cmd.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &script])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    hide_window(&mut cmd);
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            logger.log(&format!("Auto-mute no pudo iniciar: {}", e));
+            if let Ok(mut s) = ui.lock() {
+                s.mute = MuteState::ManualNeeded;
+                render_dashboard(&s, ansi_enabled);
+            }
             return;
         }
     };
 
-    println!();
-    println!("================================================================");
-    println!("  Corneta OFICIAL \"{}\" ACTIVA (Spotify Soloist)", cfg.name);
-    println!("  1. Abre Spotify en tu telefono -> Dispositivos -> \"{}\"", cfg.name);
-    println!("  2. Controla TODO desde tu telefono (play, pausa, volumen, cola).");
-    println!("  3. Tip: silencia solo 'soloist.exe' en el Mezclador de volumen");
-    println!("     de Windows (1 vez) para oirla solo en 3D en Minecraft.");
-    println!("  No cierres esta ventana mientras juegas.");
-    println!("  (Para resetear: ejecuta CornetaSpotify.exe --reset)");
-    println!("================================================================");
-    println!();
-
-    let ws_stop = Arc::new(Mutex::new(false));
-    let ws_stop_bg = Arc::clone(&ws_stop);
-    let data_dir_bg = soloist_data_dir.to_path_buf();
-    let srv_bg = cfg.server_url.clone();
-    let tok_bg = cfg.token.clone();
-
-    thread::spawn(move || soloist_ws_bridge(data_dir_bg, srv_bg, tok_bg, ws_stop_bg));
-
-    match child.wait() {
-        Ok(status) => println!("[INFO] Soloist detenido ({}).", status),
-        Err(e) => println!("[ERROR] Fallo esperando a soloist.exe: {}", e),
+    if let Some(stdout) = child.stdout.take() {
+        let reader = BufReader::new(stdout);
+        for line in reader.lines().map_while(Result::ok) {
+            if stop_flag.lock().map(|v| *v).unwrap_or(true) {
+                break;
+            }
+            let st = line.trim();
+            match st {
+                "MUTED" => {
+                    logger.log("Auto-mute aplicado correctamente a soloist.exe.");
+                    if let Ok(mut s) = ui.lock() {
+                        if s.mute != MuteState::Muted {
+                            s.mute = MuteState::Muted;
+                            render_dashboard(&s, ansi_enabled);
+                        }
+                    }
+                }
+                "ERR_DEV" | "ERR_MGR" | "ERR_ENUM" => {
+                    logger.log(&format!("Auto-mute aviso: {}", st));
+                    if let Ok(mut s) = ui.lock() {
+                        if s.mute == MuteState::Pending {
+                            s.mute = MuteState::ManualNeeded;
+                            render_dashboard(&s, ansi_enabled);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
     }
 
-    if let Ok(mut s) = ws_stop.lock() {
-        *s = true;
-    };
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
+#[cfg(not(windows))]
+fn run_windows_auto_mute_watcher(
+    _target_pid: u32,
+    ui: Arc<Mutex<DashboardState>>,
+    _logger: AppLogger,
+    _stop_flag: Arc<Mutex<bool>>,
+    ansi_enabled: bool,
+) {
+    if let Ok(mut s) = ui.lock() {
+        s.mute = MuteState::ManualNeeded;
+        render_dashboard(&s, ansi_enabled);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn soloist_ws_bridge(
     data_dir: PathBuf,
     server_url: String,
     token: String,
+    ui: Arc<Mutex<DashboardState>>,
+    logger: AppLogger,
     stop_flag: Arc<Mutex<bool>>,
+    token_revoked: Arc<Mutex<bool>>,
+    ansi_enabled: bool,
 ) {
     let mut last_track_key = String::new();
     let mut last_status = String::new();
     let mut last_volume: Option<i32> = None;
+    let mut playhead = PlayheadTracker::default();
 
     while !stop_flag.lock().map(|v| *v).unwrap_or(true) {
         let addr_path = data_dir.join("ws.addr");
@@ -467,18 +2105,23 @@ fn soloist_ws_bridge(
             .filter(|s| !s.is_empty());
 
         let (Some(addr), Some(port)) = (addr, port) else {
-            thread::sleep(Duration::from_millis(400));
+            thread::sleep(Duration::from_millis(350));
             continue;
         };
 
         let ws_url = format!("ws://{}:{}", addr, port);
         let (mut socket, _) = match connect(ws_url.as_str()) {
             Ok(pair) => {
-                println!("[OK] Puente conectado a Spotify Soloist ({}).", ws_url);
+                logger.log(&format!("Puente WS conectado a {}.", ws_url));
+                if let Ok(mut s) = ui.lock() {
+                    s.spotify = SpotifyState::Connected;
+                    s.notice = None;
+                    render_dashboard(&s, ansi_enabled);
+                }
                 pair
             }
             Err(_) => {
-                thread::sleep(Duration::from_secs(1));
+                thread::sleep(Duration::from_millis(900));
                 continue;
             }
         };
@@ -497,6 +2140,11 @@ fn soloist_ws_bridge(
                             &mut last_track_key,
                             &mut last_status,
                             &mut last_volume,
+                            &mut playhead,
+                            &ui,
+                            &logger,
+                            &token_revoked,
+                            ansi_enabled,
                         );
                     }
                 }
@@ -509,10 +2157,50 @@ fn soloist_ws_bridge(
             }
         }
 
+        if !stop_flag.lock().map(|v| *v).unwrap_or(true) {
+            logger.log("Conexión WS cerrada; reintentando...");
+            if let Ok(mut s) = ui.lock() {
+                s.spotify = SpotifyState::Reconnecting;
+                render_dashboard(&s, ansi_enabled);
+            }
+        }
         thread::sleep(Duration::from_secs(1));
     }
 }
 
+fn apply_post_result(
+    res: PostResult,
+    s: &mut DashboardState,
+    token_revoked: &Arc<Mutex<bool>>,
+) {
+    match res {
+        PostResult::Ok(_) => {
+            s.server = ServerState::Online;
+            s.notice = None;
+        }
+        PostResult::Unauthorized => {
+            s.server = ServerState::Offline;
+            s.notice = Some("Tu token de Minecraft ya no es válido.".to_string());
+            if let Ok(mut f) = token_revoked.lock() {
+                *f = true;
+            }
+        }
+        PostResult::NoSpeakerLinked => {
+            s.server = ServerState::Online;
+            s.notice = Some("Usa /corneta spotify vincular en el juego.".to_string());
+        }
+        PostResult::UnsupportedSeek => {
+            s.server = ServerState::Online;
+            s.notice = Some("Actualiza CornetaJBL.jar en el server para sincronizar seeks.".to_string());
+        }
+        PostResult::Offline(_) => {
+            s.server = ServerState::Offline;
+            s.notice = Some("El servidor de Minecraft no respondió.".to_string());
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn handle_soloist_event(
     msg: &Value,
     server_url: &str,
@@ -520,6 +2208,11 @@ fn handle_soloist_event(
     last_track_key: &mut String,
     last_status: &mut String,
     last_volume: &mut Option<i32>,
+    playhead: &mut PlayheadTracker,
+    ui: &Arc<Mutex<DashboardState>>,
+    logger: &AppLogger,
+    token_revoked: &Arc<Mutex<bool>>,
+    ansi_enabled: bool,
 ) {
     let ev_type = msg
         .get("type")
@@ -529,7 +2222,33 @@ fn handle_soloist_event(
 
     match ev_type.as_str() {
         "track_changed" => {
-            send_soloist_item_if_new(msg, server_url, token, last_track_key);
+            send_soloist_item_if_new(
+                msg,
+                server_url,
+                token,
+                last_track_key,
+                playhead,
+                ui,
+                logger,
+                token_revoked,
+                ansi_enabled,
+            );
+        }
+        "position_sync" | "seek" | "seeked" | "position_changed" => {
+            let explicit_seek = matches!(ev_type.as_str(), "seek" | "seeked");
+            handle_possible_seek(
+                msg,
+                server_url,
+                token,
+                last_track_key,
+                last_status,
+                playhead,
+                explicit_seek,
+                ui,
+                logger,
+                token_revoked,
+                ansi_enabled,
+            );
         }
         "playback_changed" => {
             let status = msg
@@ -537,22 +2256,86 @@ fn handle_soloist_event(
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_lowercase();
-            if status.is_empty() || status == *last_status {
+            if status.is_empty() {
+                return;
+            }
+            if status == *last_status {
+                handle_possible_seek(
+                    msg,
+                    server_url,
+                    token,
+                    last_track_key,
+                    last_status,
+                    playhead,
+                    false,
+                    ui,
+                    logger,
+                    token_revoked,
+                    ansi_enabled,
+                );
                 return;
             }
             match status.as_str() {
                 "playing" => {
                     *last_status = status;
-                    post_event(server_url, token, json!({ "action": "resume" }), Some("Play"));
+                    let res = post_event(
+                        server_url,
+                        token,
+                        json!({ "action": "resume" }),
+                        Some(logger),
+                    );
+                    if let Ok(mut s) = ui.lock() {
+                        s.playback = "playing".to_string();
+                        apply_post_result(res, &mut s, token_revoked);
+                        s.push_event("▶ Reproduciendo".to_string());
+                        render_dashboard(&s, ansi_enabled);
+                    }
+                    if let Some((pos_ms, sp)) = extract_soloist_position(msg) {
+                        playhead.update(pos_ms, sp.unwrap_or(1.0));
+                    } else if let Some(exp) = playhead.expected_position_ms() {
+                        playhead.update(exp, 1.0);
+                    }
                 }
                 "paused" => {
                     *last_status = status;
-                    post_event(server_url, token, json!({ "action": "pause" }), Some("Pausa"));
+                    let res = post_event(
+                        server_url,
+                        token,
+                        json!({ "action": "pause" }),
+                        Some(logger),
+                    );
+                    if let Ok(mut s) = ui.lock() {
+                        s.playback = "paused".to_string();
+                        apply_post_result(res, &mut s, token_revoked);
+                        s.push_event("▌▌ En pausa".to_string());
+                        render_dashboard(&s, ansi_enabled);
+                    }
+                    if let Some((pos_ms, _)) = extract_soloist_position(msg) {
+                        playhead.update(pos_ms, 0.0);
+                    } else if let Some(exp) = playhead.expected_position_ms() {
+                        playhead.update(exp, 0.0);
+                    }
                 }
                 "stopped" | "idle" => {
                     *last_status = status;
                     *last_track_key = String::new();
-                    post_event(server_url, token, json!({ "action": "stop" }), Some("Detenido"));
+                    playhead.clear_track();
+                    let res = post_event(
+                        server_url,
+                        token,
+                        json!({ "action": "stop" }),
+                        Some(logger),
+                    );
+                    if let Ok(mut s) = ui.lock() {
+                        s.playback = "stopped".to_string();
+                        s.title.clear();
+                        s.artist.clear();
+                        s.position_ms = 0;
+                        s.duration_ms = 0;
+                        apply_post_result(res, &mut s, token_revoked);
+                        s.push_event("■ Música detenida".to_string());
+                        render_dashboard(&s, ansi_enabled);
+                    }
                 }
                 _ => {}
             }
@@ -561,39 +2344,168 @@ fn handle_soloist_event(
             if let Some(vol) = extract_soloist_volume(msg) {
                 if *last_volume != Some(vol) {
                     *last_volume = Some(vol);
-                    let lbl = format!("Volumen {}%", vol);
-                    post_event(
+                    let res = post_event(
                         server_url,
                         token,
                         json!({ "action": "volume", "volume": vol }),
-                        Some(&lbl),
+                        Some(logger),
                     );
+                    if let Ok(mut s) = ui.lock() {
+                        s.volume = Some(vol);
+                        apply_post_result(res, &mut s, token_revoked);
+                        s.push_event(format!("Volumen en Minecraft: {}%", vol));
+                        render_dashboard(&s, ansi_enabled);
+                    }
                 }
             }
         }
         "playback_state" => {
-            send_soloist_item_if_new(msg, server_url, token, last_track_key);
+            let started_new = send_soloist_item_if_new(
+                msg,
+                server_url,
+                token,
+                last_track_key,
+                playhead,
+                ui,
+                logger,
+                token_revoked,
+                ansi_enabled,
+            );
+            let mut changed = false;
             if let Some(vol) = extract_soloist_volume(msg) {
-                *last_volume = Some(vol);
+                if *last_volume != Some(vol) {
+                    *last_volume = Some(vol);
+                    changed = true;
+                }
             }
             if let Some(status) = msg.get("status").and_then(|v| v.as_str()) {
-                *last_status = status.to_lowercase();
+                let low = status.to_lowercase();
+                if low != *last_status {
+                    *last_status = low;
+                    changed = true;
+                }
+            }
+            if !started_new {
+                handle_possible_seek(
+                    msg,
+                    server_url,
+                    token,
+                    last_track_key,
+                    last_status,
+                    playhead,
+                    false,
+                    ui,
+                    logger,
+                    token_revoked,
+                    ansi_enabled,
+                );
+            }
+            if changed {
+                if let Ok(mut s) = ui.lock() {
+                    s.volume = *last_volume;
+                    s.playback = last_status.clone();
+                    render_dashboard(&s, ansi_enabled);
+                }
             }
         }
         _ => {}
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn handle_possible_seek(
+    msg: &Value,
+    server_url: &str,
+    token: &str,
+    last_track_key: &str,
+    last_status: &str,
+    playhead: &mut PlayheadTracker,
+    explicit_seek: bool,
+    ui: &Arc<Mutex<DashboardState>>,
+    logger: &AppLogger,
+    token_revoked: &Arc<Mutex<bool>>,
+    ansi_enabled: bool,
+) {
+    let Some((pos_ms, opt_speed)) = extract_soloist_position(msg) else {
+        return;
+    };
+    let speed = opt_speed.unwrap_or(if last_status == "playing" { 1.0 } else { 0.0 });
+    let prev_expected = playhead.expected_position_ms();
+    playhead.update(pos_ms, speed);
+
+    if last_track_key.is_empty() {
+        return;
+    }
+
+    let jumped = match prev_expected {
+        Some(exp) => {
+            let diff = if pos_ms >= exp {
+                pos_ms - exp
+            } else {
+                exp - pos_ms
+            };
+            diff >= 1800
+        }
+        None => explicit_seek,
+    };
+
+    if !explicit_seek && !jumped {
+        return;
+    }
+
+    // Evitar ráfaga si el usuario arrastra la barra rápido
+    if !explicit_seek {
+        if let Some(last) = playhead.last_seek_sent_at {
+            if last.elapsed() < Duration::from_millis(280) {
+                return;
+            }
+        }
+    }
+    playhead.last_seek_sent_at = Some(Instant::now());
+
+    let res = post_event(
+        server_url,
+        token,
+        json!({ "action": "seek", "position_ms": pos_ms }),
+        Some(logger),
+    );
+    let is_unsupported = matches!(res, PostResult::UnsupportedSeek);
+    if is_unsupported && playhead.warned_unsupported_seek {
+        return;
+    }
+    if is_unsupported {
+        playhead.warned_unsupported_seek = true;
+    }
+
+    if let Ok(mut s) = ui.lock() {
+        s.position_ms = pos_ms;
+        if playhead.duration_ms > 0 {
+            s.duration_ms = playhead.duration_ms;
+        }
+        apply_post_result(res, &mut s, token_revoked);
+        if !is_unsupported {
+            s.push_event(format!("Posición: {}", format_ms(pos_ms)));
+        }
+        render_dashboard(&s, ansi_enabled);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn send_soloist_item_if_new(
     msg: &Value,
     server_url: &str,
     token: &str,
     last_track_key: &mut String,
-) {
+    playhead: &mut PlayheadTracker,
+    ui: &Arc<Mutex<DashboardState>>,
+    logger: &AppLogger,
+    token_revoked: &Arc<Mutex<bool>>,
+    ansi_enabled: bool,
+) -> bool {
     let item = msg.get("item").or_else(|| msg.get("track"));
-    let Some(item) = item else { return };
+    let Some(item) = item else { return false };
     if item.is_null() {
-        return;
+        return false;
     }
 
     let uri = item.get("uri").and_then(|v| v.as_str()).unwrap_or("");
@@ -604,16 +2516,16 @@ fn send_soloist_item_if_new(
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .trim();
-    let artist = item
-        .pointer("/decorations/identity/artists/0/name")
-        .or_else(|| item.pointer("/artists/0/name"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .trim();
+    let artist = extract_soloist_artists(item);
+    let duration_ms = item
+        .pointer("/decorations/playback/duration_ms")
+        .or_else(|| item.get("duration_ms"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
 
-    let (track_key, payload, label) = if let Some(sp_url) = extract_spotify_track_url(id, uri) {
+    let (track_key, mut payload, label) = if let Some(sp_url) = extract_spotify_track_url(id, uri) {
         let lbl = if title.is_empty() {
-            sp_url.clone()
+            "Canción de Spotify".to_string()
         } else if artist.is_empty() {
             title.to_string()
         } else {
@@ -637,14 +2549,95 @@ fn send_soloist_item_if_new(
         };
         (lbl.clone(), payload, lbl)
     } else {
-        return;
+        return false;
     };
 
     if track_key == *last_track_key {
-        return;
+        if duration_ms > 0 {
+            playhead.duration_ms = duration_ms;
+        }
+        return false;
     }
     *last_track_key = track_key;
-    post_event(server_url, token, payload, Some(&label));
+
+    let initial_pos = extract_soloist_position(msg).map(|(p, _)| p).unwrap_or(0);
+    let initial_speed = extract_soloist_position(msg)
+        .and_then(|(_, sp)| sp)
+        .unwrap_or(1.0);
+    if initial_pos > 2000 {
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("position_ms".to_string(), json!(initial_pos));
+        }
+    }
+    playhead.duration_ms = duration_ms;
+    playhead.update(initial_pos, initial_speed);
+
+    let res = post_event(server_url, token, payload, Some(logger));
+    if let Ok(mut s) = ui.lock() {
+        s.title = if title.is_empty() {
+            "Canción de Spotify".to_string()
+        } else {
+            title.to_string()
+        };
+        s.artist = artist.to_string();
+        s.playback = "playing".to_string();
+        s.position_ms = initial_pos;
+        s.duration_ms = duration_ms;
+        apply_post_result(res, &mut s, token_revoked);
+        s.push_event(format!("♫ {}", truncate_chars(&label, 42)));
+        render_dashboard(&s, ansi_enabled);
+    }
+    true
+}
+
+fn extract_soloist_artists(item: &Value) -> String {
+    // Formato oficial Soloist v2.x: /decorations/creators/*/entity/decorations/identity/name
+    if let Some(arr) = item.pointer("/decorations/creators").and_then(|v| v.as_array()) {
+        let names: Vec<String> = arr
+            .iter()
+            .filter_map(|c| {
+                c.pointer("/entity/decorations/identity/name")
+                    .or_else(|| c.get("name"))
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            })
+            .take(2)
+            .collect();
+        if !names.is_empty() {
+            return names.join(", ");
+        }
+    }
+    item.pointer("/decorations/identity/artists/0/name")
+        .or_else(|| item.pointer("/artists/0/name"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string()
+}
+
+fn extract_soloist_position(msg: &Value) -> Option<(u64, Option<f64>)> {
+    let pos_ms = msg
+        .pointer("/position/position_ms")
+        .or_else(|| msg.get("position_ms"))
+        .or_else(|| msg.get("positionMs"))
+        .or_else(|| msg.get("position").filter(|v| v.is_number()))
+        .and_then(|v| {
+            v.as_u64()
+                .or_else(|| v.as_f64().map(|f| f.max(0.0).round() as u64))
+        })?;
+    let speed = msg
+        .pointer("/position/speed")
+        .or_else(|| msg.get("speed"))
+        .and_then(|v| v.as_f64());
+    Some((pos_ms, speed))
+}
+
+fn format_ms(ms: u64) -> String {
+    let total_sec = ms / 1000;
+    let m = total_sec / 60;
+    let s = total_sec % 60;
+    format!("{:02}:{:02}", m, s)
 }
 
 fn extract_soloist_volume(msg: &Value) -> Option<i32> {
@@ -655,117 +2648,256 @@ fn extract_soloist_volume(msg: &Value) -> Option<i32> {
     Some(raw.round().clamp(0.0, 100.0) as i32)
 }
 
-// --- ASISTENTE INICIAL (comun para Soloist y librespot) ---
-fn setup_wizard(cfg_path: &Path) -> Option<AppConfig> {
-    let server_url = DEFAULT_SERVER_URL.to_string();
-    let mut token = String::new();
-    let mut detected_name = String::new();
-
-    println!("  Configuracion inicial (solo se hace 1 vez):");
-    if let Some(clip) = read_windows_clipboard() {
-        if looks_like_token(&clip) {
-            println!("  [AUTO] Detecte tu token en el portapapeles!");
-            match check_token(&server_url, &clip) {
-                TokenCheck::Ok { device, linked } => {
-                    println!("  [OK] Corneta en Minecraft: \"{}\"", device);
-                    if !linked {
-                        println!("  [AVISO] Recuerda hacer /corneta spotify token mirando tu JBL o llevando tu Bluetooth.");
-                    }
-                    let ans = prompt("  Usar este token? (Enter = SI, n = escribir otro): ");
-                    if !is_no(&ans) {
-                        token = clip;
-                        detected_name = device;
-                    }
-                }
-                TokenCheck::Invalid => {
-                    println!("  (El texto del portapapeles no es un token valido.)");
-                }
-                TokenCheck::Offline => {
-                    let ans = prompt("  Usar el token del portapapeles? (Enter = SI, n = otro): ");
-                    if !is_no(&ans) {
-                        token = clip;
-                    }
-                }
-            }
-        }
+// --- RENDERIZADO BONITO DE LA VENTANA ---
+fn clear_screen(ansi_enabled: bool) {
+    if ansi_enabled {
+        print!("\x1b[2J\x1b[H");
+        let _ = io::stdout().flush();
     }
-
-    if token.is_empty() {
-        println!();
-        println!("  En Minecraft (mirando tu JBL Fija o llevando tu Bluetooth) escribe:");
-        println!("    /corneta spotify token   (clic para copiarlo)");
-        println!();
-        let entered = prompt("  Pega tu TOKEN (o copialo en el juego y pulsa Enter): ");
-        if entered.is_empty() {
-            if let Some(clip) = read_windows_clipboard() {
-                if looks_like_token(&clip) {
-                    token = clip;
-                    println!("  [AUTO] Token leido del portapapeles!");
-                }
-            }
-        } else {
-            token = entered.split_whitespace().collect::<String>();
-        }
-
-        if token.is_empty() {
-            println!("[AVISO] No se ingreso ningun token.");
-            return None;
-        }
-
-        match check_token(&server_url, &token) {
-            TokenCheck::Ok { device, linked } => {
-                detected_name = device;
-                if !linked {
-                    println!("  [AVISO] Aun no tienes una corneta vinculada en Minecraft. Usa /corneta spotify vincular.");
-                }
-            }
-            TokenCheck::Invalid => {
-                println!("[ERROR] Ese token no es valido en {}.", server_url);
-                return None;
-            }
-            TokenCheck::Offline => {
-                println!("[AVISO] MCServerHost no respondio ahorita, lo guardare igual.");
-            }
-        }
-    }
-
-    let default_name = if !detected_name.is_empty() {
-        detected_name
-    } else {
-        "Mi Corneta Uneflix".to_string()
-    };
-    let name_prompt = format!("  Nombre en Spotify [Enter = \"{}\"]: ", default_name);
-    let entered_name = prompt(&name_prompt);
-    let final_name = if entered_name.is_empty() {
-        default_name
-    } else {
-        entered_name
-    };
-
-    let cfg = AppConfig {
-        server_url,
-        name: final_name,
-        token,
-        engine: String::new(),
-        soloist_key_configured: false,
-    };
-    save_config(cfg_path, &cfg);
-    Some(cfg)
 }
 
-fn check_mcserver(server_url: &str) {
+fn clear_current_line(ansi_enabled: bool) {
+    if ansi_enabled {
+        print!("\r\x1b[2K");
+        let _ = io::stdout().flush();
+    }
+}
+
+fn box_line(theme: &Theme, plain: &str, styled: &str) {
+    let vis_len = visual_len(plain);
+    let pad = BOX_INNER_WIDTH.saturating_sub(vis_len);
+    println!(
+        "  {} {}{} {}",
+        theme.green("│"),
+        styled,
+        " ".repeat(pad),
+        theme.green("│")
+    );
+}
+
+fn print_header(theme: &Theme, ansi_enabled: bool, title: &str, subtitle: &str) {
+    clear_screen(ansi_enabled);
+    let border = "─".repeat(BOX_INNER_WIDTH + 2);
+    println!();
+    println!("  {}{}{}", theme.green("╭"), theme.green(&border), theme.green("╮"));
+    let h_plain = "♫  CornetaSpotify  •  Tu corneta real en Minecraft";
+    box_line(theme, h_plain, &theme.bold_white(h_plain));
+    println!("  {}{}{}", theme.green("├"), theme.green(&border), theme.green("┤"));
+    let t_plain = truncate_chars(title, BOX_INNER_WIDTH);
+    box_line(theme, &t_plain, &theme.bold_green(&t_plain));
+    let s_plain = truncate_chars(subtitle, BOX_INNER_WIDTH);
+    box_line(theme, &s_plain, &theme.gray(&s_plain));
+    println!("  {}{}{}", theme.green("╰"), theme.green(&border), theme.green("╯"));
+    println!();
+}
+
+fn render_dashboard(s: &DashboardState, ansi_enabled: bool) {
+    clear_screen(ansi_enabled);
+    let t = &s.theme;
+    let border = "─".repeat(BOX_INNER_WIDTH + 2);
+
+    println!();
+    println!("  {}{}{}", t.green("╭"), t.green(&border), t.green("╮"));
+    let status_badge = if s.spotify == SpotifyState::Connected {
+        "ACTIVA"
+    } else {
+        "CONECTANDO"
+    };
+    let head_plain = format!("♫  CornetaSpotify  •  {}", status_badge);
+    let head_styled = format!(
+        "{}  {}  {}",
+        t.bold_white("♫  CornetaSpotify"),
+        t.gray("•"),
+        if s.spotify == SpotifyState::Connected {
+            t.bold_green(status_badge)
+        } else {
+            t.yellow(status_badge)
+        }
+    );
+    box_line(t, &head_plain, &head_styled);
+
+    println!("  {}{}{}", t.green("├"), t.green(&border), t.green("┤"));
+
+    // Corneta
+    let dev = truncate_chars(&s.device_name, 38);
+    let dev_plain = format!("Corneta:      {}", dev);
+    let dev_styled = format!("{}  {}", t.gray("Corneta:    "), t.bold_white(&dev));
+    box_line(t, &dev_plain, &dev_styled);
+
+    // Servidor Minecraft
+    let (srv_txt, srv_styled) = match s.server {
+        ServerState::Checking => ("● Comprobando...", t.yellow("● Comprobando...")),
+        ServerState::Online => ("● Conectado", t.bold_green("● Conectado")),
+        ServerState::Offline => ("● Sin respuesta", t.red("● Sin respuesta")),
+    };
+    let srv_plain = format!("Minecraft:    {}", srv_txt);
+    box_line(
+        t,
+        &srv_plain,
+        &format!("{}  {}", t.gray("Minecraft:  "), srv_styled),
+    );
+
+    // Spotify
+    let (sp_txt, sp_styled) = match s.spotify {
+        SpotifyState::Starting => ("● Iniciando...", t.yellow("● Iniciando...")),
+        SpotifyState::Connected => ("● Listo para elegir", t.bold_green("● Listo para elegir")),
+        SpotifyState::Reconnecting => ("● Reconectando...", t.yellow("● Reconectando...")),
+    };
+    let sp_plain = format!("Spotify:      {}", sp_txt);
+    box_line(
+        t,
+        &sp_plain,
+        &format!("{}  {}", t.gray("Spotify:    "), sp_styled),
+    );
+
+    // Audio en tu PC (auto-mute)
+    let (m_txt, m_styled) = match s.mute {
+        MuteState::Pending => ("● Silenciando automáticamente...", t.yellow("● Silenciando automáticamente...")),
+        MuteState::Muted => ("● Silenciado (suena en el juego)", t.bold_green("● Silenciado (suena en el juego)")),
+        MuteState::ManualNeeded => ("! Silencia soloist.exe en Windows", t.yellow("! Silencia soloist.exe en Windows")),
+    };
+    let m_plain = format!("Audio en PC:  {}", m_txt);
+    box_line(
+        t,
+        &m_plain,
+        &format!("{}  {}", t.gray("Audio en PC:"), m_styled),
+    );
+
+    println!("  {}{}{}", t.green("├"), t.green(&border), t.green("┤"));
+
+    // Ahora suena
+    box_line(t, "Ahora suena", &t.gray("Ahora suena"));
+    if s.title.is_empty() {
+        let idle = "  En espera — elige tu corneta en Spotify";
+        box_line(t, idle, &t.gray(idle));
+    } else {
+        let song_full = if s.artist.is_empty() {
+            s.title.clone()
+        } else {
+            format!("{} - {}", s.title, s.artist)
+        };
+        let song_short = truncate_chars(&song_full, BOX_INNER_WIDTH - 4);
+        let song_plain = format!("  ♫ {}", song_short);
+        box_line(
+            t,
+            &song_plain,
+            &format!("  {} {}", t.bold_green("♫"), t.bold_white(&song_short)),
+        );
+    }
+
+    let (st_plain, st_styled) = match s.playback.as_str() {
+        "playing" => ("  Estado: ▶ Reproduciendo", format!("  {} {}", t.gray("Estado:"), t.bold_green("▶ Reproduciendo"))),
+        "paused" => ("  Estado: ▌▌ En pausa", format!("  {} {}", t.gray("Estado:"), t.yellow("▌▌ En pausa"))),
+        _ => ("  Estado: ■ En espera", format!("  {} {}", t.gray("Estado:"), t.gray("■ En espera"))),
+    };
+    box_line(t, st_plain, &st_styled);
+
+    if !s.title.is_empty() && s.duration_ms > 0 {
+        let p_plain = format!(
+            "  Tiempo: {} / {}",
+            format_ms(s.position_ms),
+            format_ms(s.duration_ms)
+        );
+        let p_styled = format!(
+            "  {} {} / {}",
+            t.gray("Tiempo:"),
+            t.bold_white(&format_ms(s.position_ms)),
+            t.gray(&format_ms(s.duration_ms))
+        );
+        box_line(t, &p_plain, &p_styled);
+    }
+
+    if let Some(vol) = s.volume {
+        let bar_w = 14usize;
+        let filled = ((vol.clamp(0, 100) as usize) * bar_w + 50) / 100;
+        let filled_str = "█".repeat(filled);
+        let empty_str = "░".repeat(bar_w.saturating_sub(filled));
+        let v_plain = format!("  Volumen: {}{}  {}%", filled_str, empty_str, vol);
+        let v_styled = format!(
+            "  {} {}{}  {}",
+            t.gray("Volumen:"),
+            t.green(&filled_str),
+            t.gray(&empty_str),
+            t.bold_white(&format!("{}%", vol))
+        );
+        box_line(t, &v_plain, &v_styled);
+    }
+
+    if let Some(ref note) = s.notice {
+        println!("  {}{}{}", t.green("├"), t.green(&border), t.green("┤"));
+        let n_plain = truncate_chars(&format!("Aviso: {}", note), BOX_INNER_WIDTH);
+        box_line(t, &n_plain, &t.yellow(&n_plain));
+    }
+
+    if !s.recent.is_empty() {
+        println!("  {}{}{}", t.green("├"), t.green(&border), t.green("┤"));
+        box_line(t, "Actividad reciente", &t.gray("Actividad reciente"));
+        for ev in &s.recent {
+            let e_plain = truncate_chars(ev, BOX_INNER_WIDTH);
+            box_line(t, &e_plain, &t.gray(&e_plain));
+        }
+    }
+
+    println!("  {}{}{}", t.green("├"), t.green(&border), t.green("┤"));
+    box_line(t, "Cómo usarla:", &t.bold_white("Cómo usarla:"));
+    let h1 = "  1. Abre Spotify en tu teléfono o PC";
+    let h2 = truncate_chars(
+        &format!("  2. Toca Dispositivos -> \"{}\"", s.device_name),
+        BOX_INNER_WIDTH,
+    );
+    let h3 = "  3. Controla música y volumen desde ahí";
+    box_line(t, h1, &t.gray(h1));
+    box_line(t, &h2, &t.gray(&h2));
+    box_line(t, h3, &t.gray(h3));
+    box_line(t, "", "");
+    let foot = "Deja esta ventana abierta mientras juegas.";
+    box_line(t, foot, &t.gray(foot));
+    println!("  {}{}{}", t.green("╰"), t.green(&border), t.green("╯"));
+    println!();
+    println!(
+        "  {}",
+        t.gray(&if s.soloist_version.is_empty() {
+            "Logs: corneta.log  •  Actualizar: --update  •  Reset: --reset".to_string()
+        } else {
+            format!(
+                "Soloist {}  •  corneta.log  •  --update  •  --reset",
+                s.soloist_version
+            )
+        })
+    );
+}
+
+fn visual_len(s: &str) -> usize {
+    s.chars().count()
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    let count = s.chars().count();
+    if count <= max_chars {
+        return s.to_string();
+    }
+    if max_chars <= 1 {
+        return "…".to_string();
+    }
+    let mut out: String = s.chars().take(max_chars - 1).collect();
+    out.push('…');
+    out
+}
+
+fn check_mcserver_quiet(server_url: &str, logger: &AppLogger) -> bool {
     let status_url = format!("{}/status", server_url.trim_end_matches('/'));
-    if ureq::get(&status_url)
+    match ureq::get(&status_url)
         .timeout(Duration::from_secs(5))
         .call()
-        .is_ok()
     {
-        println!("[OK] Conectado a MCServerHost ({}).", server_url);
-    } else {
-        println!(
-            "[AVISO] MCServerHost no respondio en {} (revisa si el server esta encendido).",
-            status_url
-        );
+        Ok(_) => {
+            logger.log(&format!("MCServerHost accesible en {}.", server_url));
+            true
+        }
+        Err(e) => {
+            logger.log(&format!("MCServerHost no respondió ({}): {}", status_url, e));
+            false
+        }
     }
 }
 
@@ -775,20 +2907,30 @@ fn link_spotify_oauth(
     librespot_bin: &Path,
     cache_dir: &Path,
     cfg: &AppConfig,
+    theme: &Theme,
+    logger: &AppLogger,
+    ansi_enabled: bool,
 ) -> bool {
     let _ = fs::create_dir_all(cache_dir);
     let creds_file = cache_dir.join("credentials.json");
 
+    print_header(
+        theme,
+        ansi_enabled,
+        "Inicia sesión en Spotify",
+        "Se abrirá tu navegador automáticamente",
+    );
+    println!(
+        "  Conectando con tu corneta \"{}\"",
+        theme.bold_white(&cfg.name)
+    );
     println!();
-    println!("================================================================");
-    println!("  Iniciando sesion en Spotify Premium -> \"{}\"", cfg.name);
-    println!("  (Se abrira tu navegador solo; inicia sesion y dale Aceptar)");
-    println!("================================================================");
 
     let mut child = match spawn_librespot(exe_dir, librespot_bin, cfg, true) {
         Ok(c) => c,
         Err(e) => {
-            println!("[ERROR] No se pudo iniciar librespot.exe: {}", e);
+            logger.log(&format!("Error iniciando librespot.exe: {}", e));
+            println!("  {} No pude iniciar librespot.exe.", theme.red("✗"));
             return false;
         }
     };
@@ -796,11 +2938,13 @@ fn link_spotify_oauth(
     let opened_urls = Arc::new(Mutex::new(HashSet::<String>::new()));
     if let Some(stdout) = child.stdout.take() {
         let opened = Arc::clone(&opened_urls);
-        thread::spawn(move || watch_oauth_stream_lossy(stdout, opened, false));
+        let log_out = logger.clone();
+        thread::spawn(move || watch_oauth_stream_lossy(stdout, opened, log_out));
     }
     if let Some(stderr) = child.stderr.take() {
         let opened = Arc::clone(&opened_urls);
-        thread::spawn(move || watch_oauth_stream_lossy(stderr, opened, true));
+        let log_err = logger.clone();
+        thread::spawn(move || watch_oauth_stream_lossy(stderr, opened, log_err));
     }
 
     let mut success = false;
@@ -821,26 +2965,55 @@ fn link_spotify_oauth(
     let _ = child.wait();
 
     if success {
-        println!();
-        println!("  [LISTO] Spotify conectado correctamente!");
+        println!("  {} {}", theme.bold_green("✓"), "¡Spotify conectado!");
+        true
     } else {
-        println!();
-        println!("  [AVISO] No se completo el inicio de sesion en Spotify.");
+        println!(
+            "  {} No se completó el inicio de sesión en Spotify.",
+            theme.red("✗")
+        );
+        false
     }
-    success
 }
 
-fn run_librespot_speaker(exe_dir: &Path, librespot_bin: &Path, cfg: &AppConfig) {
-    println!();
-    check_mcserver(&cfg.server_url);
+fn run_librespot_speaker(
+    exe_dir: &Path,
+    librespot_bin: &Path,
+    cfg: &AppConfig,
+    theme: &Theme,
+    logger: &AppLogger,
+    ansi_enabled: bool,
+) {
+    let ui = Arc::new(Mutex::new(DashboardState::new(
+        cfg.name.clone(),
+        "librespot".to_string(),
+        ansi_enabled,
+    )));
+    {
+        let mut s = ui.lock().unwrap();
+        s.mute = MuteState::Muted; // librespot usa backend pipe (sin audio en PC)
+        render_dashboard(&s, ansi_enabled);
+    }
+
+    let srv_ok = check_mcserver_quiet(&cfg.server_url, logger);
+    if let Ok(mut s) = ui.lock() {
+        s.server = if srv_ok { ServerState::Online } else { ServerState::Offline };
+        render_dashboard(&s, ansi_enabled);
+    }
 
     let mut child = match spawn_librespot(exe_dir, librespot_bin, cfg, false) {
         Ok(c) => c,
         Err(e) => {
-            println!("[ERROR] No pude encender librespot.exe: {}", e);
+            logger.log(&format!("Error iniciando librespot.exe: {}", e));
+            println!("  {} No pude encender librespot.exe.", theme.red("✗"));
             return;
         }
     };
+
+    if let Ok(mut s) = ui.lock() {
+        s.spotify = SpotifyState::Connected;
+        render_dashboard(&s, ansi_enabled);
+    }
 
     if let Some(mut stdout) = child.stdout.take() {
         thread::spawn(move || {
@@ -851,21 +3024,15 @@ fn run_librespot_speaker(exe_dir: &Path, librespot_bin: &Path, cfg: &AppConfig) 
     if let Some(stderr) = child.stderr.take() {
         let srv = cfg.server_url.clone();
         let tok = cfg.token.clone();
-        thread::spawn(move || watch_runtime_stderr(stderr, srv, tok));
+        let ui_bg = Arc::clone(&ui);
+        let log_bg = logger.clone();
+        thread::spawn(move || {
+            watch_runtime_stderr(stderr, srv, tok, ui_bg, log_bg, ansi_enabled);
+        });
     }
 
-    println!();
-    println!("================================================================");
-    println!("  LISTO! Tu corneta \"{}\" esta ACTIVA en Spotify.", cfg.name);
-    println!("  Abre Spotify -> Dispositivos -> elige \"{}\".", cfg.name);
-    println!("  No cierres esta ventana mientras juegas.");
-    println!("================================================================");
-    println!();
-
-    match child.wait() {
-        Ok(status) => println!("[INFO] Corneta detenida ({}).", status),
-        Err(e) => println!("[ERROR] Fallo esperando a librespot.exe: {}", e),
-    }
+    let _ = child.wait();
+    logger.log("librespot.exe detenido.");
 }
 
 fn spawn_librespot(
@@ -914,14 +3081,15 @@ fn spawn_librespot(
         .env("CORNETA_SERVER_URL", cfg.server_url.trim_end_matches('/'))
         .env("CORNETA_TOKEN", &cfg.token)
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
+        .stderr(Stdio::piped());
+    hide_window(&mut cmd);
+    cmd.spawn()
 }
 
 fn watch_oauth_stream_lossy<R: io::Read>(
     stream: R,
     opened: Arc<Mutex<HashSet<String>>>,
-    print_logs: bool,
+    logger: AppLogger,
 ) {
     let mut reader = BufReader::new(stream);
     let mut buf = Vec::new();
@@ -938,21 +3106,11 @@ fn watch_oauth_stream_lossy<R: io::Read>(
                         .map(|mut s| s.insert(url.clone()))
                         .unwrap_or(false);
                     if should_open {
-                        println!("  [OK] Abriendo Spotify en tu navegador...");
-                        println!("       (Si no se abrio, entra a: {})", url);
+                        println!("  Abriendo Spotify en tu navegador...");
                         open_url_in_browser(&url);
                     }
-                } else if print_logs {
-                    let low = trimmed.to_lowercase();
-                    if low.contains("authenticated")
-                        || low.contains("error")
-                        || low.contains("failed")
-                        || low.contains("warn")
-                        || low.contains("oauth")
-                        || low.contains("5588")
-                    {
-                        println!("  {}", trimmed);
-                    }
+                } else {
+                    logger.log(&format!("[librespot] {}", trimmed));
                 }
             }
         }
@@ -976,12 +3134,18 @@ fn parse_loading_line(line: &str) -> Option<(String, String, String)> {
     Some((title, artists, uri))
 }
 
-fn watch_runtime_stderr<R: io::Read>(stream: R, server_url: String, token: String) {
+fn watch_runtime_stderr<R: io::Read>(
+    stream: R,
+    server_url: String,
+    token: String,
+    ui: Arc<Mutex<DashboardState>>,
+    logger: AppLogger,
+    ansi_enabled: bool,
+) {
     let reader = BufReader::new(stream);
     let mut warned_audio_key = false;
     for line in reader.lines().map_while(Result::ok) {
         if let Some((title, artists, uri)) = parse_loading_line(&line) {
-            println!("♫ Detectada en Spotify: {} - {}", title, artists);
             let sp_url = extract_spotify_track_url("", &uri);
             let (dedup_key, payload) = if let Some(url) = sp_url {
                 (url.clone(), json!({ "action": "play", "spotify_url": url }))
@@ -995,7 +3159,18 @@ fn watch_runtime_stderr<R: io::Read>(stream: R, server_url: String, token: Strin
             };
 
             if mark_and_should_send_track(&dedup_key) {
-                post_event(&server_url, &token, payload, Some(&title));
+                let res = post_event(&server_url, &token, payload, Some(&logger));
+                if let Ok(mut s) = ui.lock() {
+                    s.title = title.clone();
+                    s.artist = artists.clone();
+                    s.playback = "playing".to_string();
+                    s.server = match res {
+                        PostResult::Ok(_) | PostResult::NoSpeakerLinked => ServerState::Online,
+                        _ => ServerState::Offline,
+                    };
+                    s.push_event(format!("♫ {}", truncate_chars(&format!("{} - {}", title, artists), 42)));
+                    render_dashboard(&s, ansi_enabled);
+                }
             }
         } else if line.contains("error audio key")
             || line.contains("Unable to load key")
@@ -1005,19 +3180,17 @@ fn watch_runtime_stderr<R: io::Read>(stream: R, server_url: String, token: Strin
             mark_audio_key_error();
             if !warned_audio_key {
                 warned_audio_key = true;
-                println!("[INFO] Spotify bloqueo la clave de audio en librespot (pon soloist.exe para solucion total).");
+                if let Ok(mut s) = ui.lock() {
+                    s.notice = Some(
+                        "Tu cuenta necesita Spotify Soloist (borra librespot para actualizar)."
+                            .to_string(),
+                    );
+                    render_dashboard(&s, ansi_enabled);
+                }
             }
-        } else if line.contains("Authenticated") {
-            println!("{}", line);
-        } else if (line.contains("ERROR") || line.contains("WARN"))
-            && !line.contains("context is not available")
-            && !line.contains("context didn't have any tracks")
-            && !line.contains("could not dispatch player event")
-            && !line.contains("setup of state failed")
-            && !line.contains("Response status code: 404")
-            && !line.contains("the provided context has no tracks")
-        {
-            println!("{}", line);
+            logger.log(&format!("[librespot] {}", line));
+        } else {
+            logger.log(&format!("[librespot] {}", line));
         }
     }
 }
@@ -1082,20 +3255,18 @@ fn looks_like_token(s: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
 
-fn read_windows_clipboard() -> Option<String> {
-    let out = Command::new("powershell")
-        .args(["-NoProfile", "-Command", "Get-Clipboard"])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
+fn looks_like_soloist_api_key(s: &str, mc_token: &str) -> bool {
+    let t = s.trim();
+    if t.is_empty() || t == mc_token.trim() {
+        return false;
     }
-    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if s.is_empty() {
-        None
-    } else {
-        Some(s)
+    if t.starts_with("http://") || t.starts_with("https://") {
+        return false;
     }
+    if t.contains(char::is_whitespace) {
+        return false;
+    }
+    t.len() >= 20 && t.len() <= 256 && t.is_ascii()
 }
 
 fn open_url_in_browser(url: &str) {
@@ -1103,13 +3274,14 @@ fn open_url_in_browser(url: &str) {
         return;
     }
     let escaped = url.replace('\'', "''");
-    let _ = Command::new("powershell")
-        .args([
-            "-NoProfile",
-            "-Command",
-            &format!("Start-Process '{}'", escaped),
-        ])
-        .spawn();
+    let mut cmd = Command::new("powershell");
+    cmd.args([
+        "-NoProfile",
+        "-Command",
+        &format!("Start-Process '{}'", escaped),
+    ]);
+    hide_window(&mut cmd);
+    let _ = cmd.spawn();
 }
 
 fn has_credentials(cache_dir: &Path) -> bool {
@@ -1122,9 +3294,14 @@ fn has_file_content(p: &Path) -> bool {
 
 fn load_config(path: &Path) -> Option<AppConfig> {
     let text = fs::read_to_string(path).ok()?;
-    let cfg: AppConfig = serde_json::from_str(&text).ok()?;
+    let mut cfg: AppConfig = serde_json::from_str(&text).ok()?;
     if cfg.token.trim().is_empty() || cfg.name.trim().is_empty() {
         return None;
+    }
+    if cfg.server_url.trim().is_empty()
+        || (!cfg.server_url.starts_with("http://") && !cfg.server_url.starts_with("https://"))
+    {
+        cfg.server_url = DEFAULT_SERVER_URL.to_string();
     }
     Some(cfg)
 }
@@ -1135,19 +3312,356 @@ fn save_config(path: &Path, cfg: &AppConfig) {
     }
 }
 
-fn prompt(msg: &str) -> String {
+fn prompt_with_hub(stdin_hub: &mut StdinHub, msg: &str) -> String {
     print!("{}", msg);
     let _ = io::stdout().flush();
-    let mut buf = String::new();
-    let _ = io::stdin().read_line(&mut buf);
-    buf.trim().to_string()
+    stdin_hub.read_line_blocking()
 }
 
-fn pause_exit() {
+fn pause_exit(theme: &Theme, stdin_hub: &mut StdinHub) {
     println!();
-    let _ = prompt("Pulsa Enter para salir...");
+    let _ = prompt_with_hub(
+        stdin_hub,
+        &format!("  {}", theme.gray("Pulsa Enter para cerrar...")),
+    );
 }
 
 fn is_no(s: &str) -> bool {
     matches!(s.to_lowercase().as_str(), "n" | "no")
+}
+
+// --- UTILIDADES NATIVAS DE WINDOWS (sin crates extra) ---
+#[cfg(windows)]
+fn hide_window(cmd: &mut Command) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    cmd.creation_flags(CREATE_NO_WINDOW);
+}
+
+#[cfg(not(windows))]
+fn hide_window(_cmd: &mut Command) {}
+
+#[cfg(windows)]
+fn init_console_ui(title: &str) -> bool {
+    use std::ffi::c_void;
+    const STD_OUTPUT_HANDLE: u32 = (-11i32) as u32;
+    const ENABLE_VIRTUAL_TERMINAL_PROCESSING: u32 = 0x0004;
+    const CP_UTF8: u32 = 65001;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetStdHandle(n_std_handle: u32) -> *mut c_void;
+        fn GetConsoleMode(h_console_handle: *mut c_void, lp_mode: *mut u32) -> i32;
+        fn SetConsoleMode(h_console_handle: *mut c_void, dw_mode: u32) -> i32;
+        fn SetConsoleTitleW(lp_console_title: *const u16) -> i32;
+        fn SetConsoleOutputCP(w_code_page_id: u32) -> i32;
+    }
+
+    let wide: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        let _ = SetConsoleTitleW(wide.as_ptr());
+        let _ = SetConsoleOutputCP(CP_UTF8);
+        let handle = GetStdHandle(STD_OUTPUT_HANDLE);
+        if handle.is_null() || handle == (-1isize) as *mut c_void {
+            return false;
+        }
+        let mut mode: u32 = 0;
+        if GetConsoleMode(handle, &mut mode) == 0 {
+            return false;
+        }
+        SetConsoleMode(handle, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING) != 0
+    }
+}
+
+#[cfg(not(windows))]
+fn init_console_ui(_title: &str) -> bool {
+    true
+}
+
+#[cfg(windows)]
+fn read_clipboard() -> Option<String> {
+    use std::ffi::c_void;
+    const CF_UNICODETEXT: u32 = 13;
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn OpenClipboard(h_wnd_new_owner: *mut c_void) -> i32;
+        fn CloseClipboard() -> i32;
+        fn GetClipboardData(u_format: u32) -> *mut c_void;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GlobalLock(h_mem: *mut c_void) -> *mut c_void;
+        fn GlobalUnlock(h_mem: *mut c_void) -> i32;
+    }
+
+    unsafe {
+        if OpenClipboard(std::ptr::null_mut()) == 0 {
+            return None;
+        }
+        let handle = GetClipboardData(CF_UNICODETEXT);
+        if handle.is_null() {
+            let _ = CloseClipboard();
+            return None;
+        }
+        let ptr = GlobalLock(handle) as *const u16;
+        if ptr.is_null() {
+            let _ = CloseClipboard();
+            return None;
+        }
+
+        let mut len = 0usize;
+        const MAX_CHARS: usize = 2048;
+        while len < MAX_CHARS && *ptr.add(len) != 0 {
+            len += 1;
+        }
+        let slice = std::slice::from_raw_parts(ptr, len);
+        let text = String::from_utf16_lossy(slice).trim().to_string();
+
+        let _ = GlobalUnlock(handle);
+        let _ = CloseClipboard();
+
+        if text.is_empty() {
+            None
+        } else {
+            Some(text)
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn read_clipboard() -> Option<String> {
+    None
+}
+
+#[cfg(windows)]
+fn local_hhmm() -> String {
+    let (h, m, _) = win_local_time();
+    format!("{:02}:{:02}", h, m)
+}
+
+#[cfg(windows)]
+fn local_hhmmss() -> String {
+    let (h, m, s) = win_local_time();
+    format!("{:02}:{:02}:{:02}", h, m, s)
+}
+
+#[cfg(windows)]
+fn win_local_time() -> (u16, u16, u16) {
+    #[repr(C)]
+    struct SystemTime {
+        year: u16,
+        month: u16,
+        day_of_week: u16,
+        day: u16,
+        hour: u16,
+        minute: u16,
+        second: u16,
+        milliseconds: u16,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetLocalTime(lp_system_time: *mut SystemTime);
+    }
+    let mut st = SystemTime {
+        year: 0,
+        month: 0,
+        day_of_week: 0,
+        day: 0,
+        hour: 0,
+        minute: 0,
+        second: 0,
+        milliseconds: 0,
+    };
+    unsafe {
+        GetLocalTime(&mut st);
+    }
+    (st.hour, st.minute, st.second)
+}
+
+#[cfg(not(windows))]
+fn local_hhmm() -> String {
+    "00:00".to_string()
+}
+
+#[cfg(not(windows))]
+fn local_hhmmss() -> String {
+    "00:00:00".to_string()
+}
+
+// --- PROTECCIONES AUTOMÁTICAS (ZIP, INSTANCIA ÚNICA, PROCESOS COLGADOS, RESTOS) ---
+fn looks_like_running_from_zip_temp(exe_dir: &Path) -> bool {
+    let low = exe_dir.to_string_lossy().to_lowercase();
+    (low.contains("\\appdata\\local\\temp\\") || low.contains("\\temp\\"))
+        && (low.contains(".zip\\") || low.contains(".zip"))
+}
+
+fn cleanup_leftover_files(exe_dir: &Path, logger: &AppLogger) {
+    let old_bin = exe_dir.join("soloist.exe.old");
+    if old_bin.exists() {
+        let _ = clear_readonly(&old_bin);
+        if fs::remove_file(&old_bin).is_ok() {
+            logger.log("Limpiado archivo temporal soloist.exe.old.");
+        }
+    }
+    if let Ok(entries) = fs::read_dir(exe_dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_file() {
+                if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                    let low = name.to_lowercase();
+                    if low.starts_with("soloist") && low.ends_with(".zip") {
+                        let _ = fs::remove_file(&p);
+                        logger.log(&format!("Limpiado zip temporal: {}", name));
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn rescue_misplaced_soloist(exe_dir: &Path, logger: &AppLogger) {
+    let target = exe_dir.join("soloist.exe");
+    if target.exists() {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(exe_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        if !dir.is_dir() {
+            continue;
+        }
+        let dir_name = dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_lowercase();
+        if dir_name == "soloist_data" || dir_name == "cache" {
+            continue;
+        }
+        let candidate = dir.join("soloist.exe");
+        if candidate.exists()
+            && fs::metadata(&candidate)
+                .map(|m| m.len() >= MIN_SOLOIST_BYTES)
+                .unwrap_or(false)
+        {
+            if fs::rename(&candidate, &target).is_ok() || fs::copy(&candidate, &target).is_ok() {
+                logger.log(&format!(
+                    "Rescatado soloist.exe desde subcarpeta '{}'.",
+                    dir_name
+                ));
+                return;
+            }
+        }
+    }
+}
+
+fn clear_readonly(path: &Path) -> io::Result<()> {
+    let mut perms = fs::metadata(path)?.permissions();
+    perms.set_readonly(false);
+    fs::set_permissions(path, perms)
+}
+
+#[cfg(windows)]
+fn stop_local_soloist_processes(exe_dir: &Path, logger: &AppLogger) {
+    let target_exe = exe_dir.join("soloist.exe").to_string_lossy().replace('\'', "''");
+    let script = format!(
+        "$ErrorActionPreference = 'SilentlyContinue'\n\
+         $target = '{target}'\n\
+         $procs = Get-CimInstance Win32_Process -Filter \"Name='soloist.exe'\"\n\
+         foreach ($p in $procs) {{\n\
+           if ($p.ExecutablePath -and ($p.ExecutablePath -ieq $target)) {{\n\
+             Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue\n\
+             Write-Output ('KILLED:' + $p.ProcessId)\n\
+           }}\n\
+         }}",
+        target = target_exe
+    );
+    let mut cmd = Command::new("powershell");
+    cmd.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &script])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    hide_window(&mut cmd);
+    if let Ok(out) = cmd.output() {
+        let txt = String::from_utf8_lossy(&out.stdout);
+        for line in txt.lines() {
+            let trimmed = line.trim();
+            if !trimmed.is_empty() {
+                logger.log(&format!("Cerrado proceso previo de soloist ({}).", trimmed));
+            }
+        }
+        if !txt.trim().is_empty() {
+            thread::sleep(Duration::from_millis(500));
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn stop_local_soloist_processes(_exe_dir: &Path, _logger: &AppLogger) {}
+
+#[cfg(windows)]
+struct SingleInstanceGuard {
+    handle: *mut std::ffi::c_void,
+}
+
+#[cfg(windows)]
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            #[link(name = "kernel32")]
+            extern "system" {
+                fn CloseHandle(h_object: *mut std::ffi::c_void) -> i32;
+            }
+            unsafe {
+                let _ = CloseHandle(self.handle);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn acquire_single_instance_guard() -> Option<SingleInstanceGuard> {
+    use std::ffi::c_void;
+    const ERROR_ALREADY_EXISTS: u32 = 183;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateMutexW(
+            lp_mutex_attributes: *mut c_void,
+            b_initial_owner: i32,
+            lp_name: *const u16,
+        ) -> *mut c_void;
+        fn GetLastError() -> u32;
+        fn CloseHandle(h_object: *mut c_void) -> i32;
+    }
+
+    let name: Vec<u16> = "Local\\CornetaSpotify_Instance"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        let handle = CreateMutexW(std::ptr::null_mut(), 1, name.as_ptr());
+        if handle.is_null() {
+            return Some(SingleInstanceGuard {
+                handle: std::ptr::null_mut(),
+            });
+        }
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            let _ = CloseHandle(handle);
+            return None;
+        }
+        Some(SingleInstanceGuard { handle })
+    }
+}
+
+#[cfg(not(windows))]
+struct SingleInstanceGuard;
+
+#[cfg(not(windows))]
+fn acquire_single_instance_guard() -> Option<SingleInstanceGuard> {
+    Some(SingleInstanceGuard)
 }

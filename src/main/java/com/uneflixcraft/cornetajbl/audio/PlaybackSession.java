@@ -43,6 +43,7 @@ public class PlaybackSession {
     private volatile boolean loading;
     private volatile boolean trackStartedOnce;
     private volatile long emptyFramesAfterStart;
+    private volatile long pendingSeekMs;
     private final AtomicBoolean running = new AtomicBoolean(true);
 
     private final AudioPlayer lavaPlayer;
@@ -58,6 +59,14 @@ public class PlaybackSession {
                            Location initialLocation, float distance, double volume, boolean loop,
                            boolean portable, UUID ownerPlayerUuid, String bluetoothUid, BlockKey fixedKey,
                            Runnable onFinishCallback) {
+        this(plugin, vcApi, song, initialLocation, distance, volume, loop,
+                portable, ownerPlayerUuid, bluetoothUid, fixedKey, 0L, onFinishCallback);
+    }
+
+    public PlaybackSession(CornetaJblPlugin plugin, VoicechatServerApi vcApi, SongInfo song,
+                           Location initialLocation, float distance, double volume, boolean loop,
+                           boolean portable, UUID ownerPlayerUuid, String bluetoothUid, BlockKey fixedKey,
+                           long initialPositionMs, Runnable onFinishCallback) {
         this.plugin = plugin;
         this.vcApi = vcApi;
         this.song = song;
@@ -73,6 +82,7 @@ public class PlaybackSession {
         this.loading = true;
         this.trackStartedOnce = false;
         this.emptyFramesAfterStart = 0;
+        this.pendingSeekMs = Math.max(0L, initialPositionMs);
         this.currentWorldName = initialLocation.getWorld().getName();
         this.onFinishCallback = onFinishCallback;
 
@@ -116,6 +126,17 @@ public class PlaybackSession {
                     stop();
                 });
                 return;
+            }
+            long seekTarget = this.pendingSeekMs;
+            this.pendingSeekMs = 0L;
+            if (seekTarget > 0L && track.isSeekable()) {
+                long duration = track.getDuration();
+                long clamped = duration > 500L ? Math.min(seekTarget, duration - 500L) : seekTarget;
+                try {
+                    track.setPosition(clamped);
+                } catch (Exception e) {
+                    plugin.getLogger().fine("No se pudo posicionar track inicial en " + clamped + "ms: " + e.getMessage());
+                }
             }
             this.lavaPlayer.playTrack(track);
             this.trackStartedOnce = true;
@@ -263,5 +284,40 @@ public class PlaybackSession {
         this.paused = paused;
         lavaPlayer.setPaused(paused);
         refreshHologram();
+    }
+
+    public long getPositionMs() {
+        AudioTrack track = lavaPlayer.getPlayingTrack();
+        if (track != null) return Math.max(0L, track.getPosition());
+        return Math.max(0L, pendingSeekMs);
+    }
+
+    public long getDurationMs() {
+        AudioTrack track = lavaPlayer.getPlayingTrack();
+        if (track != null) return Math.max(0L, track.getDuration());
+        return Math.max(0L, song.durationMs());
+    }
+
+    public boolean seekTo(long positionMs) {
+        if (!running.get()) return false;
+        long target = Math.max(0L, positionMs);
+        AudioTrack track = lavaPlayer.getPlayingTrack();
+        if (loading || track == null) {
+            this.pendingSeekMs = target;
+            return true;
+        }
+        if (!track.isSeekable()) {
+            return false;
+        }
+        long duration = track.getDuration();
+        long clamped = duration > 500L ? Math.min(target, duration - 500L) : target;
+        try {
+            track.setPosition(clamped);
+            try { channel.flush(); } catch (Exception ignored) {}
+            return true;
+        } catch (Exception e) {
+            plugin.getLogger().fine("No se pudo mover la posición a " + clamped + "ms: " + e.getMessage());
+            return false;
+        }
     }
 }

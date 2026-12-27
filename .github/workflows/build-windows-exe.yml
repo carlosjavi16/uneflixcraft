@@ -50,20 +50,25 @@ jobs:
           @"
           CornetaSpotify - Tu corneta real en la app de Spotify (CornetaJBL)
           ==================================================================
-          RECOMENDADO (funciona en TODAS las cuentas, nuevas o viejas, Free o Premium):
-          1. Descarga 'soloist.exe' oficial de Spotify (no podemos incluirlo por licencia):
-             https://soloist-builds.spotifycdn.com/soloist_release_windows_x86_64.zip
-             y extrae soloist.exe en ESTA MISMA carpeta.
-          2. Genera tu API Key gratis (Spotify Soloist API Key) en:
-             https://developer.spotify.com/
-          3. En Minecraft (mirando tu JBL o llevando tu Bluetooth), usa:
-             /corneta spotify token   (clic para copiarlo).
-          4. Abre CornetaSpotify.exe:
-             - Detecta soloist.exe y tu token automaticamente.
-             - Pegas tu API Key 1 sola vez y queda listo para siempre.
-             - En Windows, silencia solo 'soloist.exe' en el Mezclador de volumen
-               (1 vez) para oir la musica solo en 3D dentro de Minecraft.
-          (Para resetear todo, ejecuta CornetaSpotify.exe --reset)
+          COMO USAR (casi todo es automatico, solo la 1ra vez):
+          1. Abre CornetaSpotify.exe.
+          2. En Minecraft (mirando tu JBL o llevando tu Bluetooth), escribe:
+             /corneta spotify token   y haz clic en el token para copiarlo.
+             (CornetaSpotify lo detecta solo, sin pegarlo.)
+          3. CornetaSpotify descarga y ACTUALIZA solo el componente oficial de
+             Spotify (soloist.exe, ~10 MB) si falta, esta viejo o danado,
+             sin borrar tu sesion ni tu API Key.
+          4. Se abre la pagina oficial de Spotify Soloist API Key:
+             inicia sesion (pide Premium 1 vez), genera tu clave y copiala.
+             (CornetaSpotify la detecta y guarda automaticamente.)
+          5. Listo! CornetaSpotify silencia automaticamente soloist.exe en
+             Windows para que oigas la musica solo en 3D dentro de Minecraft.
+
+          Opciones extra:
+            CornetaSpotify.exe --update    Forzar actualizacion de soloist.exe
+            CornetaSpotify.exe --reset     Empezar configuracion desde cero
+            CornetaSpotify.exe --no-mute   No silenciar soloist.exe en Windows
+            CornetaSpotify.exe --verbose   Ver logs tecnicos (tambien en corneta.log)
           "@ | Set-Content -Path dist/LEEME_PRIMERO.txt -Encoding UTF8
           Compress-Archive -Path dist/* -DestinationPath CornetaSpotify-Windows.zip -Force
 

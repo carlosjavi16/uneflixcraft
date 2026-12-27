@@ -197,12 +197,16 @@ public class UneflixBridgeServer {
             obj.addProperty("playing", !session.isPaused());
             obj.addProperty("paused", session.isPaused());
             obj.addProperty("volume", VolumeMath.toPercent(session.getVolume()));
+            obj.addProperty("position_ms", session.getPositionMs());
+            obj.addProperty("duration_ms", session.getDurationMs());
             obj.addProperty("title", session.getSong().title());
             obj.addProperty("artist", session.getSong().author());
         } else {
             obj.addProperty("playing", false);
             obj.addProperty("paused", false);
             obj.addProperty("volume", VolumeMath.toPercent(fallbackVol));
+            obj.addProperty("position_ms", 0L);
+            obj.addProperty("duration_ms", 0L);
         }
     }
 
@@ -234,7 +238,7 @@ public class UneflixBridgeServer {
 
         String action = getString(body, "action").toLowerCase();
         if (action.isBlank()) {
-            sendJson(exchange, 400, errorJson("Falta el campo 'action' (play|pause|resume|toggle|stop|volume)"));
+            sendJson(exchange, 400, errorJson("Falta el campo 'action' (play|pause|resume|toggle|stop|volume|seek)"));
             return;
         }
 
@@ -293,6 +297,21 @@ public class UneflixBridgeServer {
                 res.addProperty("volume", VolumeMath.toPercent(clamped));
                 sendJson(exchange, 200, res);
             }
+            case "seek" -> {
+                Long rawPos = getOptionalLong(body, "position_ms", "positionMs", "position");
+                if (rawPos == null) {
+                    sendJson(exchange, 400, errorJson("Falta el campo 'position_ms' (milisegundos >= 0)"));
+                    return;
+                }
+                long posMs = Math.max(0L, rawPos);
+                Bukkit.getScheduler().runTask(plugin, () -> {
+                    PlaybackSession s = findSession(auth);
+                    if (s != null) s.seekTo(posMs);
+                });
+                JsonObject res = okJson("Posición actualizada");
+                res.addProperty("position_ms", posMs);
+                sendJson(exchange, 200, res);
+            }
             default -> sendJson(exchange, 400, errorJson("Acción desconocida: " + action));
         }
     }
@@ -317,38 +336,41 @@ public class UneflixBridgeServer {
 
         String label = auth.isGlobal() ? deviceName : auth.playerLink().getDeviceName();
         final String finalQuery = query;
+        Long requestedPos = getOptionalLong(body, "position_ms", "positionMs", "position");
+        final long initialPosMs = requestedPos != null ? Math.max(0L, requestedPos) : 0L;
         plugin.getYoutubeService().searchForBurn(finalQuery, label).whenComplete((song, error) -> {
             if (error != null || song == null) {
                 plugin.getLogger().warning("[Uneflix Server] No se encontró audio para '" + finalQuery + "' (" + label + "): "
                         + (error != null ? error.getMessage() : "null"));
                 return;
             }
-            Bukkit.getScheduler().runTask(plugin, () -> playOnTarget(auth, label, song));
+            Bukkit.getScheduler().runTask(plugin, () -> playOnTarget(auth, label, song, initialPosMs));
         });
 
         JsonObject res = okJson("Buscando y enviando canción a " + label);
         res.addProperty("device", label);
         res.addProperty("query", finalQuery);
+        if (initialPosMs > 0L) res.addProperty("position_ms", initialPosMs);
         sendJson(exchange, 202, res);
     }
 
-    private void playOnTarget(AuthTarget auth, String label, SongInfo song) {
+    private void playOnTarget(AuthTarget auth, String label, SongInfo song, long initialPosMs) {
         if (auth.isGlobal()) {
-            playOnSpeaker(linkedFixedKey, linkedBluetoothOwner, label, song);
+            playOnSpeaker(linkedFixedKey, linkedBluetoothOwner, label, song, initialPosMs);
         } else {
             PlayerLink link = auth.playerLink();
             BlockKey fixed = link.getMode() == LinkMode.FIXED ? link.getFixedKey() : null;
             UUID btOwner = link.getMode() == LinkMode.BLUETOOTH ? link.getPlayerUuid() : null;
-            playOnSpeaker(fixed, btOwner, label, song);
+            playOnSpeaker(fixed, btOwner, label, song, initialPosMs);
         }
     }
 
-    private void playOnSpeaker(BlockKey fixedKey, UUID btOwner, String label, SongInfo song) {
+    private void playOnSpeaker(BlockKey fixedKey, UUID btOwner, String label, SongInfo song, long initialPosMs) {
         if (fixedKey != null) {
             FixedSpeakerData data = plugin.getFixedSpeakerManager().get(fixedKey);
             if (data == null) return;
             Player actor = btOwner != null ? Bukkit.getPlayer(btOwner) : null;
-            plugin.getVoiceBridge().playFixedStream(data, song, actor);
+            plugin.getVoiceBridge().playFixedStream(data, song, actor, initialPosMs);
             return;
         }
         if (btOwner != null) {
@@ -356,7 +378,7 @@ public class UneflixBridgeServer {
             if (player == null || !player.isOnline()) return;
             ItemStack bt = findBluetoothSpeaker(player);
             if (bt == null) return;
-            if (plugin.getVoiceBridge().playPortableStream(player, bt, song)) {
+            if (plugin.getVoiceBridge().playPortableStream(player, bt, song, initialPosMs)) {
                 player.sendActionBar(TextUtil.color("&a♫ [" + label + "] &f" + TextUtil.truncate(song.title(), 34)));
             }
         }
@@ -527,6 +549,17 @@ public class UneflixBridgeServer {
     private String getString(JsonObject obj, String key) {
         if (obj == null || !obj.has(key) || obj.get(key).isJsonNull()) return "";
         try { return obj.get(key).getAsString().trim(); } catch (Exception e) { return ""; }
+    }
+
+    private Long getOptionalLong(JsonObject obj, String... keys) {
+        if (obj == null) return null;
+        for (String key : keys) {
+            if (!obj.has(key) || obj.get(key).isJsonNull()) continue;
+            try {
+                return Math.round(obj.get(key).getAsDouble());
+            } catch (Exception ignored) {}
+        }
+        return null;
     }
 
     private String firstNonBlank(String... values) {

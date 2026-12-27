@@ -111,6 +111,10 @@ public class VoiceChatBridge implements VoicechatPlugin {
      * sin sobrescribir ni duplicar el disco físico insertado.
      */
     public boolean playFixedStream(FixedSpeakerData data, SongInfo song, Player actor) {
+        return playFixedStream(data, song, actor, 0L);
+    }
+
+    public boolean playFixedStream(FixedSpeakerData data, SongInfo song, Player actor, long initialPositionMs) {
         if (song == null) return false;
         if (serverApi == null) {
             if (actor != null) actor.sendMessage(plugin.prefix().append(TextUtil.color("&cSimple Voice Chat todavía no está activo en el servidor.")));
@@ -129,7 +133,7 @@ public class VoiceChatBridge implements VoicechatPlugin {
                 plugin, serverApi, song, center, dist,
                 data.getVolume(), data.isLoop(), false,
                 actor != null ? actor.getUniqueId() : data.getOwnerUuid(),
-                null, data.getKey(),
+                null, data.getKey(), Math.max(0L, initialPositionMs),
                 () -> {
                     PlaybackSession s = ref.get();
                     if (s != null) fixedSessions.remove(data.getKey(), s);
@@ -164,6 +168,10 @@ public class VoiceChatBridge implements VoicechatPlugin {
      * sin sobrescribir ni duplicar el disco físico guardado.
      */
     public boolean playPortableStream(Player carrier, ItemStack speakerItem, SongInfo song) {
+        return playPortableStream(carrier, speakerItem, song, 0L);
+    }
+
+    public boolean playPortableStream(Player carrier, ItemStack speakerItem, SongInfo song, long initialPositionMs) {
         if (song == null) return false;
         if (serverApi == null) {
             carrier.sendMessage(plugin.prefix().append(TextUtil.color("&cSimple Voice Chat todavía no está activo en el servidor.")));
@@ -183,7 +191,7 @@ public class VoiceChatBridge implements VoicechatPlugin {
         PlaybackSession session = new PlaybackSession(
                 plugin, serverApi, song, startLoc, dist,
                 vol, loop, true,
-                carrier.getUniqueId(), uid, null,
+                carrier.getUniqueId(), uid, null, Math.max(0L, initialPositionMs),
                 () -> {
                     PlaybackSession s = ref.get();
                     if (s != null) portableSessions.remove(carrier.getUniqueId(), s);
