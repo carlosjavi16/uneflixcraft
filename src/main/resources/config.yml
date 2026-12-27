@@ -64,5 +64,18 @@ discos:
 
 crafteos:
   habilitar-disco-virgen: true
-  habilitar-cornetica-bluetooth: true
-  habilitar-corneta-jbl-fija: true
+  # Un solo ítem: Corneta JBL (portátil en mano o fija con Shift + Clic derecho en un bloque)
+  habilitar-corneta-jbl: true
+  corneta-jbl:
+    # 5 diamantes en total (4 + tocadiscos), 1 bloque de redstone, 2 bloques de notas y 1 bloque de hierro.
+    # Puedes cambiar cualquier material (ej. H: "NETHERITE_INGOT") y aplicar con /corneta admin reload.
+    forma:
+      - "DRD"
+      - "NJN"
+      - "DHD"
+    ingredientes:
+      D: "DIAMOND"
+      R: "REDSTONE_BLOCK"
+      N: "NOTE_BLOCK"
+      J: "JUKEBOX"
+      H: "IRON_BLOCK"

@@ -61,15 +61,37 @@ public class SpeakerListener implements Listener {
         event.setCurrentItem(current);
     }
 
-    // Colocar Corneta JBL Fija (y bloquear colocar Cornetica Bluetooth como NoteBlock normal)
+    // Colocar Corneta JBL (Shift + Clic derecho la instala fija; sin Shift abre panel portátil)
     @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
     public void onBlockPlace(BlockPlaceEvent event) {
         ItemStack item = event.getItemInHand();
         Player player = event.getPlayer();
 
         if (plugin.getItemFactory().isBluetoothSpeaker(item)) {
-            event.setCancelled(true);
-            plugin.getGuiManager().openBluetoothMenu(player, item);
+            if (!player.isSneaking()) {
+                event.setCancelled(true);
+                plugin.getGuiManager().openBluetoothMenu(player, item);
+                return;
+            }
+            // Instalar como Corneta JBL Fija conservando volumen, bucle y disco si tenía uno
+            double vol = plugin.getItemFactory().getSpeakerVolume(item);
+            boolean loop = plugin.getItemFactory().isSpeakerLoop(item);
+            SongInfo disc = plugin.getItemFactory().readSong(item);
+
+            plugin.getVoiceBridge().stopPortable(player.getUniqueId());
+            BlockKey key = BlockKey.of(event.getBlockPlaced());
+            FixedSpeakerData data = plugin.getFixedSpeakerManager().register(key, player.getUniqueId());
+            data.setVolume(vol);
+            data.setLoop(loop);
+            if (disc != null) {
+                data.setInsertedDisc(disc);
+            }
+            plugin.getFixedSpeakerManager().save();
+
+            player.playSound(event.getBlockPlaced().getLocation(), Sound.BLOCK_ANVIL_LAND, 0.45f, 1.5f);
+            player.sendMessage(plugin.prefix().append(TextUtil.color(
+                    "&a¡Corneta JBL instalada fija! &7Rómpela cuando quieras para llevártela de nuevo encima."
+            )));
             return;
         }
 
@@ -78,7 +100,7 @@ public class SpeakerListener implements Listener {
             plugin.getFixedSpeakerManager().register(key, player.getUniqueId());
             player.playSound(event.getBlockPlaced().getLocation(), Sound.BLOCK_ANVIL_LAND, 0.45f, 1.5f);
             player.sendMessage(plugin.prefix().append(TextUtil.color(
-                    "&a¡Corneta JBL Fija instalada! &7Clic derecho con un &dDisco Quemado &7para poner música o con la mano vacía para controles."
+                    "&a¡Corneta JBL instalada fija! &7Clic derecho con un &dDisco Quemado &7para poner música o con la mano vacía para controles."
             )));
         }
     }
@@ -178,8 +200,20 @@ public class SpeakerListener implements Listener {
         if (event.getHand() != EquipmentSlot.HAND) return;
         ItemStack hand = player.getInventory().getItemInMainHand();
 
-        // 1. Clic derecho sosteniendo la Cornetica Bluetooth portátil
+        // 1. Clic derecho sosteniendo la Corneta JBL unificada
         if (plugin.getItemFactory().isBluetoothSpeaker(hand)) {
+            // Si está mirando una JBL Fija ya colocada y NO se agacha, abrir el panel de esa fija
+            if (clicked != null && action == Action.RIGHT_CLICK_BLOCK && !player.isSneaking()
+                    && plugin.getFixedSpeakerManager().isFixedSpeaker(BlockKey.of(clicked))) {
+                event.setCancelled(true);
+                FixedSpeakerData data = plugin.getFixedSpeakerManager().get(BlockKey.of(clicked));
+                plugin.getGuiManager().openFixedJblMenu(player, data);
+                return;
+            }
+            // Si está agachado haciendo clic derecho en un bloque, dejar que BlockPlaceEvent la instale fija
+            if (action == Action.RIGHT_CLICK_BLOCK && player.isSneaking()) {
+                return;
+            }
             event.setCancelled(true);
             plugin.getGuiManager().openBluetoothMenu(player, hand);
             return;

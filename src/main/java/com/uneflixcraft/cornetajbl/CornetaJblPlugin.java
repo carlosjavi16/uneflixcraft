@@ -109,6 +109,7 @@ public class CornetaJblPlugin extends JavaPlugin {
 
     public NamespacedKey getHoloKey() { return holoKey; }
     public ItemFactory getItemFactory() { return itemFactory; }
+    public RecipeManager getRecipeManager() { return recipeManager; }
     public YouTubeAudioService getYoutubeService() { return youtubeService; }
     public VoiceChatBridge getVoiceBridge() { return voiceBridge; }
     public FixedSpeakerManager getFixedSpeakerManager() { return fixedSpeakerManager; }

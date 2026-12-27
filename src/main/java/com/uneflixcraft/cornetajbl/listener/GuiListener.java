@@ -38,9 +38,8 @@ public class GuiListener implements Listener {
         if (holder.getType() == CornetaMenuHolder.Type.RECIPES) {
             if (event.getClickedInventory() != top) return;
             int slot = event.getRawSlot();
-            if (slot == 38) plugin.getGuiManager().openRecipesMenu(player, 0);
-            else if (slot == 40) plugin.getGuiManager().openRecipesMenu(player, 1);
-            else if (slot == 42) plugin.getGuiManager().openRecipesMenu(player, 2);
+            if (slot == 39) plugin.getGuiManager().openRecipesMenu(player, 0);
+            else if (slot == 41) plugin.getGuiManager().openRecipesMenu(player, 1);
             return;
         }
 

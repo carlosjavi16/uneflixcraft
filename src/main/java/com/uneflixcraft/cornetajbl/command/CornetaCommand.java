@@ -165,7 +165,7 @@ public class CornetaCommand implements CommandExecutor, TabCompleter {
             }
             case "dar" -> {
                 if (args.length < 3) {
-                    sender.sendMessage(TextUtil.color("&eUso: &f/corneta admin dar <disco|bluetooth|jbl> [jugador]"));
+                    sender.sendMessage(TextUtil.color("&eUso: &f/corneta admin dar <disco|corneta> [jugador]"));
                     return;
                 }
                 Player target = args.length >= 4 ? Bukkit.getPlayer(args[3]) : (sender instanceof Player p ? p : null);
@@ -175,12 +175,11 @@ public class CornetaCommand implements CommandExecutor, TabCompleter {
                 }
                 ItemStack item = switch (args[2].toLowerCase()) {
                     case "disco" -> plugin.getItemFactory().createBlankDisc(1);
-                    case "bluetooth" -> plugin.getItemFactory().createBluetoothSpeaker();
-                    case "jbl" -> plugin.getItemFactory().createFixedJblItem();
+                    case "corneta", "bluetooth", "jbl" -> plugin.getItemFactory().createUnifiedSpeaker();
                     default -> null;
                 };
                 if (item == null) {
-                    sender.sendMessage(TextUtil.color("&cElige: disco, bluetooth o jbl."));
+                    sender.sendMessage(TextUtil.color("&cElige: disco o corneta (alias: jbl, bluetooth)."));
                     return;
                 }
                 target.getInventory().addItem(item);
@@ -713,7 +712,7 @@ public class CornetaCommand implements CommandExecutor, TabCompleter {
                     .stream().filter(s -> s.startsWith(args[1].toLowerCase())).toList();
         }
         if (args.length == 3 && args[0].equalsIgnoreCase("admin") && args[1].equalsIgnoreCase("dar")) {
-            return List.of("disco", "bluetooth", "jbl")
+            return List.of("disco", "corneta", "jbl", "bluetooth")
                     .stream().filter(s -> s.startsWith(args[2].toLowerCase())).toList();
         }
         if (args.length == 4 && args[0].equalsIgnoreCase("admin") && args[1].equalsIgnoreCase("dar")) {

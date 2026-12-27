@@ -120,9 +120,13 @@ public class ItemFactory {
         return readSongFromPdc(item.getItemMeta().getPersistentDataContainer());
     }
 
-    // --- 3. CORNETICA BLUETOOTH PORTÁTIL ---
+    // --- 3. CORNETA JBL UNIFICADA (Portátil en mano / Fija al colocar con Shift) ---
+    public ItemStack createUnifiedSpeaker() {
+        return createBluetoothSpeaker();
+    }
+
     public ItemStack createBluetoothSpeaker() {
-        ItemStack stack = new ItemStack(Material.NOTE_BLOCK, 1);
+        ItemStack stack = new ItemStack(Material.JUKEBOX, 1);
         ItemMeta meta = stack.getItemMeta();
         if (meta != null) {
             PersistentDataContainer pdc = meta.getPersistentDataContainer();
@@ -149,20 +153,22 @@ public class ItemFactory {
         SongInfo song = readSongFromPdc(pdc);
         double vol = getSpeakerVolume(stack);
         boolean loop = isSpeakerLoop(stack);
-        int range = (int) Math.round(plugin.getConfig().getDouble("audio.distancia-bluetooth", 18.0));
+        int rangeBt = (int) Math.round(plugin.getConfig().getDouble("audio.distancia-bluetooth", 18.0));
+        int rangeFixed = (int) Math.round(plugin.getConfig().getDouble("audio.distancia-jbl-fija", 48.0));
 
         String volLabel = vol <= 0.0 ? "&cSilenciado" : "&e" + VolumeMath.toPercent(vol) + "%";
-        meta.displayName(TextUtil.color("&b&l🔊 Cornetica Bluetooth &7(Portátil)"));
+        meta.displayName(TextUtil.color("&c&l🔊 Corneta JBL &7(Portátil / Fija)"));
         List<Component> lore = new ArrayList<>();
-        lore.add(TextUtil.color("&7Llévatela encima y la música te sigue en 3D."));
-        lore.add(TextUtil.color("&7Alcance: &b" + range + " bloques &8| &7Vol: " + volLabel + " &8| &7Bucle: " + (loop ? "&aSí" : "&cNo")));
+        lore.add(TextUtil.color("&7Llévatela encima (&b" + rangeBt + "m&7) o instálala fija (&c" + rangeFixed + "m&7)."));
+        lore.add(TextUtil.color("&7Vol: " + volLabel + " &8| &7Bucle: " + (loop ? "&aSí" : "&cNo")));
         if (song != null) {
             lore.add(TextUtil.color("&7Disco cargado: &d" + TextUtil.truncate(song.title(), 34)));
         } else {
             lore.add(TextUtil.color("&7Disco cargado: &8Ninguno"));
         }
         lore.add(TextUtil.color(" "));
-        lore.add(TextUtil.color("&eClic derecho &7para abrir panel / meter disco / Play"));
+        lore.add(TextUtil.color("&eClic derecho &7para abrir panel portátil / meter disco"));
+        lore.add(TextUtil.color("&eShift + Clic derecho &7en un bloque para instalarla fija"));
         meta.lore(lore);
         stack.setItemMeta(meta);
     }
@@ -236,26 +242,9 @@ public class ItemFactory {
         refreshBluetoothLore(speaker);
     }
 
-    // --- 4. CORNETA JBL FIJA ---
+    // --- 4. CORNETA JBL FIJA (compatibilidad con ítems antiguos; ahora es un solo ítem) ---
     public ItemStack createFixedJblItem() {
-        ItemStack stack = new ItemStack(Material.JUKEBOX, 1);
-        ItemMeta meta = stack.getItemMeta();
-        if (meta != null) {
-            int range = (int) Math.round(plugin.getConfig().getDouble("audio.distancia-jbl-fija", 48.0));
-            meta.displayName(TextUtil.color("&c&l🔊 Corneta JBL &f&lFija"));
-            meta.lore(List.of(
-                    TextUtil.color("&7Colócala en tu base o en la plaza para armar la rumba."),
-                    TextUtil.color("&7Alcance de sonido 3D: &c" + range + " bloques"),
-                    TextUtil.color(" "),
-                    TextUtil.color("&eClic derecho con Disco Quemado &7para poner música."),
-                    TextUtil.color("&eClic derecho con mano vacía &7para abrir controles.")
-            ));
-            meta.setEnchantmentGlintOverride(true);
-            meta.addItemFlags(ItemFlag.HIDE_ATTRIBUTES);
-            meta.getPersistentDataContainer().set(typeKey, PersistentDataType.STRING, TYPE_JBL_FIXED);
-            stack.setItemMeta(meta);
-        }
-        return stack;
+        return createUnifiedSpeaker();
     }
 
     private void writeSongToPdc(PersistentDataContainer pdc, SongInfo song) {

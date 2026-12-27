@@ -207,12 +207,10 @@ public class CornetaGuiManager {
 
     // --- GUÍA VISUAL DE RECETAS (/corneta recetas) ---
     public void openRecipesMenu(Player player, int tab) {
-        int clamped = Math.max(0, Math.min(2, tab));
-        String title = switch (clamped) {
-            case 1 -> "&b&lReceta: Cornetica Bluetooth";
-            case 2 -> "&c&lReceta: Corneta JBL Fija";
-            default -> "&f&lReceta: Disco Virgen";
-        };
+        int clamped = tab == 0 ? 0 : 1;
+        String title = clamped == 0
+                ? "&f&lReceta: Disco Virgen"
+                : "&c&lReceta: Corneta JBL (Portátil / Fija)";
         CornetaMenuHolder holder = new CornetaMenuHolder(CornetaMenuHolder.Type.RECIPES, null, null, clamped);
         Inventory inv = Bukkit.createInventory(holder, 45, TextUtil.color(title));
         holder.setInventory(inv);
@@ -231,31 +229,21 @@ public class CornetaGuiManager {
                     Material.GLASS_PANE, Material.IRON_INGOT, Material.GLASS_PANE
             };
             result = plugin.getItemFactory().createBlankDisc(1);
-        } else if (clamped == 1) {
-            mats = new Material[]{
-                    Material.IRON_INGOT, Material.LAPIS_LAZULI, Material.IRON_INGOT,
-                    Material.REDSTONE, Material.NOTE_BLOCK, Material.REDSTONE,
-                    Material.IRON_INGOT, Material.COPPER_INGOT, Material.IRON_INGOT
-            };
-            result = plugin.getItemFactory().createBluetoothSpeaker();
         } else {
-            mats = new Material[]{
-                    Material.IRON_INGOT, Material.REDSTONE_BLOCK, Material.IRON_INGOT,
-                    Material.NOTE_BLOCK, Material.JUKEBOX, Material.NOTE_BLOCK,
-                    Material.IRON_INGOT, Material.DIAMOND, Material.IRON_INGOT
-            };
-            result = plugin.getItemFactory().createFixedJblItem();
+            mats = plugin.getRecipeManager().getUnifiedRecipeGrid();
+            result = plugin.getItemFactory().createUnifiedSpeaker();
         }
         for (int i = 0; i < 9; i++) {
-            inv.setItem(grid[i], new ItemStack(mats[i]));
+            if (mats[i] != null && !mats[i].isAir()) {
+                inv.setItem(grid[i], new ItemStack(mats[i]));
+            }
         }
         inv.setItem(23, icon(Material.ARROW, "&e➡ Resultado", List.of()));
         inv.setItem(24, result);
 
         // Pestañas abajo
-        inv.setItem(38, icon(Material.MUSIC_DISC_5, (clamped == 0 ? "&a&l▶ " : "&f") + "1. Disco Virgen", List.of("&7Clic para ver crafteo")));
-        inv.setItem(40, icon(Material.NOTE_BLOCK, (clamped == 1 ? "&a&l▶ " : "&b") + "2. Cornetica Bluetooth", List.of("&7Clic para ver crafteo")));
-        inv.setItem(42, icon(Material.JUKEBOX, (clamped == 2 ? "&a&l▶ " : "&c") + "3. Corneta JBL Fija", List.of("&7Clic para ver crafteo")));
+        inv.setItem(39, icon(Material.MUSIC_DISC_5, (clamped == 0 ? "&a&l▶ " : "&f") + "1. Disco Virgen", List.of("&7Clic para ver crafteo")));
+        inv.setItem(41, icon(Material.JUKEBOX, (clamped == 1 ? "&a&l▶ " : "&c") + "2. Corneta JBL (Portátil / Fija)", List.of("&7Llévala encima o ponla con Shift+Clic")));
 
         player.openInventory(inv);
     }
