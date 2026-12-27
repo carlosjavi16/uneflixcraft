@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -23,6 +23,43 @@ const SPOTIFY_PAIR_URL: &str = "https://spotify.com/pair";
 const GO_LIBRESPOT_RELEASE_API: &str =
     "https://api.github.com/repos/devgianlu/go-librespot/releases/latest";
 const MIN_GO_LIBRESPOT_BYTES: u64 = 1_000_000;
+const MSYS2_MINGW64_BASE_URL: &str = "https://repo.msys2.org/mingw/mingw64/";
+const MSYS2_MINGW64_DB_URL: &str = "https://repo.msys2.org/mingw/mingw64/mingw64.db";
+const MIN_RUNTIME_DLL_BYTES: u64 = 4_096;
+const MAX_MSYS2_ARCHIVE_BYTES: u64 = 32 * 1024 * 1024;
+const WINDOWS_STATUS_DLL_NOT_FOUND: u32 = 0xC0000135;
+
+struct DllPackageSpec {
+    package: &'static str,
+    dlls: &'static [&'static str],
+}
+
+// Dependencias verificadas por tabla de importaciones PE de go-librespot.exe (windows/amd64):
+//   Directas:    libFLAC.dll, libmpg123-0.dll, libvorbis-0.dll, libvorbisenc-2.dll
+//   Transitivas: libogg-0.dll (libvorbis/libFLAC), libwinpthread-1.dll (libFLAC)
+// Soloist (soloist.exe) solo importa DLLs nativas de Windows y no requiere paquetes externos.
+const GO_LIBRESPOT_DLL_PACKAGES: &[DllPackageSpec] = &[
+    DllPackageSpec {
+        package: "mingw-w64-x86_64-libogg",
+        dlls: &["libogg-0.dll"],
+    },
+    DllPackageSpec {
+        package: "mingw-w64-x86_64-libvorbis",
+        dlls: &["libvorbis-0.dll", "libvorbisenc-2.dll"],
+    },
+    DllPackageSpec {
+        package: "mingw-w64-x86_64-flac",
+        dlls: &["libFLAC.dll"],
+    },
+    DllPackageSpec {
+        package: "mingw-w64-x86_64-mpg123",
+        dlls: &["libmpg123-0.dll"],
+    },
+    DllPackageSpec {
+        package: "mingw-w64-x86_64-libwinpthread",
+        dlls: &["libwinpthread-1.dll"],
+    },
+];
 const BOX_INNER_WIDTH: usize = 56;
 const MIN_SOLOIST_VERSION: (u32, u32, u32) = (2, 1, 0);
 const MIN_SOLOIST_BYTES: u64 = 1_000_000; // ~1 MB mínimo para descartar descargas corruptas
@@ -545,12 +582,20 @@ fn run_app(
     }
 
     // Bucle principal de motores (permite cambiar en caliente entre soloist <-> go-librespot)
+    let mut golib_force_update = force_update;
+    let mut golib_dll_retries: u32 = 0;
+    let mut soloist_deps_logged = false;
     loop {
         if cfg.engine == "golibrespot" {
+            let do_update = golib_force_update;
+            golib_force_update = false;
+            if do_update {
+                stop_local_engine_processes(&exe_dir, &logger);
+            }
             if !ensure_go_librespot_available(
                 &exe_dir,
                 &golib_bin,
-                force_update,
+                do_update,
                 &theme,
                 &logger,
                 ansi_enabled,
@@ -582,6 +627,7 @@ fn run_app(
             match outcome {
                 EngineExit::Normal => break,
                 EngineExit::SwitchEngine(target) => {
+                    golib_dll_retries = 0;
                     cfg.engine = target;
                     save_config(&cfg_path, &cfg);
                     continue;
@@ -590,6 +636,53 @@ fn run_app(
                     if !prompt_relink_mc_token(&cfg_path, &mut cfg, &soloist_data_dir, &theme, &logger, ansi_enabled, &mut stdin_hub) {
                         break;
                     }
+                    continue;
+                }
+                EngineExit::MissingBinary => {
+                    golib_dll_retries += 1;
+                    if golib_dll_retries <= 2 {
+                        let force_redownload = golib_dll_retries == 2;
+                        logger.log(&format!(
+                            "go-librespot reportó falta de DLL/dependencia; intentando reparar ({}/2, forzar={})...",
+                            golib_dll_retries, force_redownload
+                        ));
+                        stop_local_engine_processes(&exe_dir, &logger);
+                        if ensure_go_librespot_dlls(
+                            &exe_dir,
+                            force_redownload,
+                            &theme,
+                            &logger,
+                            ansi_enabled,
+                        ) {
+                            continue;
+                        }
+                    }
+                    print_header(
+                        &theme,
+                        ansi_enabled,
+                        "Faltan librerías (DLL) para go-librespot",
+                        "No se pudieron descargar automáticamente; verifica tu conexión",
+                    );
+                    println!(
+                        "  {}",
+                        theme.yellow("Puedes reintentar más tarde o usar Spotify Soloist.")
+                    );
+                    println!(
+                        "  {}",
+                        theme.gray("Volviendo al motor Spotify Soloist en 3 segundos...")
+                    );
+                    thread::sleep(Duration::from_secs(3));
+                    golib_dll_retries = 0;
+                    cfg.engine = "soloist".to_string();
+                    save_config(&cfg_path, &cfg);
+                    continue;
+                }
+                EngineExit::Crashed { ran_secs } => {
+                    if ran_secs >= 15 {
+                        golib_dll_retries = 0;
+                    }
+                    logger.log("go-librespot.exe terminó inesperadamente; reintentando en 3s...");
+                    thread::sleep(Duration::from_secs(3));
                     continue;
                 }
                 _ => {
@@ -601,6 +694,10 @@ fn run_app(
         }
 
         // Motor Spotify Soloist
+        if !soloist_deps_logged {
+            soloist_deps_logged = true;
+            logger.log("Motor 'soloist' seleccionado: solo requiere DLLs del sistema de Windows (0 descargas extra).");
+        }
         let use_soloist = ensure_soloist_up_to_date(
             &exe_dir,
             &soloist_bin,
@@ -2856,6 +2953,287 @@ fn run_windows_audio_bridge(
 }
 
 // --- MOTOR GO-LIBRESPOT (autorización web spotify.com/pair + DJ X nativo) ---
+fn is_valid_pe_dll(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() < MIN_RUNTIME_DLL_BYTES {
+        return false;
+    }
+    let Ok(mut f) = fs::File::open(path) else {
+        return false;
+    };
+    let mut magic = [0u8; 2];
+    f.read_exact(&mut magic).is_ok() && &magic == b"MZ"
+}
+
+fn missing_go_librespot_dll_packages(exe_dir: &Path, force_update: bool) -> Vec<&'static DllPackageSpec> {
+    if force_update {
+        return GO_LIBRESPOT_DLL_PACKAGES.iter().collect();
+    }
+    GO_LIBRESPOT_DLL_PACKAGES
+        .iter()
+        .filter(|spec| spec.dlls.iter().any(|dll| !is_valid_pe_dll(&exe_dir.join(dll))))
+        .collect()
+}
+
+fn list_missing_go_librespot_dlls(exe_dir: &Path) -> Vec<&'static str> {
+    let mut out = Vec::new();
+    for spec in GO_LIBRESPOT_DLL_PACKAGES {
+        for dll in spec.dlls {
+            if !is_valid_pe_dll(&exe_dir.join(dll)) {
+                out.push(*dll);
+            }
+        }
+    }
+    out
+}
+
+fn download_bytes_limited(url: &str, timeout_secs: u64) -> Result<Vec<u8>, String> {
+    let resp = ureq::get(url)
+        .set("User-Agent", "CornetaSpotify")
+        .timeout(Duration::from_secs(timeout_secs))
+        .call()
+        .map_err(|e| format!("Error descargando {}: {}", url, e))?;
+    let mut buf = Vec::new();
+    resp.into_reader()
+        .take(MAX_MSYS2_ARCHIVE_BYTES + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("Error leyendo respuesta de {}: {}", url, e))?;
+    if buf.len() as u64 > MAX_MSYS2_ARCHIVE_BYTES {
+        return Err(format!("Archivo demasiado grande: {}", url));
+    }
+    Ok(buf)
+}
+
+fn fetch_msys2_mingw64_filenames(needed_pkgs: &[&str]) -> Result<HashMap<String, String>, String> {
+    let db_bytes = download_bytes_limited(MSYS2_MINGW64_DB_URL, 30)?;
+    let decoder = ruzstd::decoding::StreamingDecoder::new(io::Cursor::new(&db_bytes[..]))
+        .map_err(|e| format!("Error descomprimiendo mingw64.db: {:?}", e))?;
+    let mut archive = tar::Archive::new(decoder);
+    let entries = archive
+        .entries()
+        .map_err(|e| format!("Error abriendo índice tar de mingw64.db: {}", e))?;
+
+    let mut map = HashMap::new();
+    for entry in entries {
+        let mut entry = entry.map_err(|e| format!("Error leyendo entrada de mingw64.db: {}", e))?;
+        let path = entry
+            .path()
+            .map_err(|e| format!("Ruta inválida en mingw64.db: {}", e))?
+            .to_string_lossy()
+            .replace('\\', "/");
+        if !path.ends_with("/desc") {
+            continue;
+        }
+        let mut content = String::new();
+        if entry.read_to_string(&mut content).is_err() {
+            continue;
+        }
+        let mut pkg_name: Option<String> = None;
+        let mut pkg_file: Option<String> = None;
+        let lines: Vec<&str> = content.lines().collect();
+        let mut i = 0;
+        while i < lines.len() {
+            match lines[i].trim() {
+                "%NAME%" if i + 1 < lines.len() => {
+                    pkg_name = Some(lines[i + 1].trim().to_string());
+                    i += 1;
+                }
+                "%FILENAME%" if i + 1 < lines.len() => {
+                    pkg_file = Some(lines[i + 1].trim().to_string());
+                    i += 1;
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        if let (Some(name), Some(file)) = (pkg_name, pkg_file) {
+            if needed_pkgs.iter().any(|p| *p == name) {
+                map.insert(name, file);
+            }
+        }
+    }
+    Ok(map)
+}
+
+fn extract_dlls_from_msys2_pkg(
+    pkg_bytes: &[u8],
+    wanted_dlls: &[&str],
+    dest_dir: &Path,
+    logger: &AppLogger,
+) -> Result<usize, String> {
+    let decoder = ruzstd::decoding::StreamingDecoder::new(io::Cursor::new(pkg_bytes))
+        .map_err(|e| format!("Error descomprimiendo paquete zstd: {:?}", e))?;
+    let mut archive = tar::Archive::new(decoder);
+    let entries = archive
+        .entries()
+        .map_err(|e| format!("Error leyendo paquete tar: {}", e))?;
+
+    let mut extracted = 0usize;
+    for entry in entries {
+        let mut entry = entry.map_err(|e| format!("Error en entrada tar: {}", e))?;
+        let norm_path = entry
+            .path()
+            .map_err(|e| format!("Ruta inválida en paquete: {}", e))?
+            .to_string_lossy()
+            .replace('\\', "/");
+        if !norm_path.to_ascii_lowercase().starts_with("mingw64/bin/") {
+            continue;
+        }
+        let Some(file_name) = norm_path.rsplit('/').next() else {
+            continue;
+        };
+        let Some(canonical_name) = wanted_dlls
+            .iter()
+            .copied()
+            .find(|w| w.eq_ignore_ascii_case(file_name))
+        else {
+            continue;
+        };
+
+        let tmp_path = dest_dir.join(format!("{}.tmp", canonical_name));
+        let dst_path = dest_dir.join(canonical_name);
+        let _ = fs::remove_file(&tmp_path);
+        let mut out = fs::File::create(&tmp_path)
+            .map_err(|e| format!("No se pudo crear {}: {}", tmp_path.display(), e))?;
+        io::copy(&mut entry, &mut out)
+            .map_err(|e| {
+                let _ = fs::remove_file(&tmp_path);
+                format!("Error extrayendo {}: {}", canonical_name, e)
+            })?;
+        drop(out);
+
+        if !is_valid_pe_dll(&tmp_path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!("DLL extraída inválida: {}", canonical_name));
+        }
+
+        let _ = clear_readonly(&dst_path);
+        let _ = fs::remove_file(&dst_path);
+        if fs::rename(&tmp_path, &dst_path).is_err() {
+            fs::copy(&tmp_path, &dst_path).map_err(|e| {
+                let _ = fs::remove_file(&tmp_path);
+                format!("No se pudo instalar {}: {}", canonical_name, e)
+            })?;
+            let _ = fs::remove_file(&tmp_path);
+        }
+        logger.log(&format!("DLL instalada: {}", canonical_name));
+        extracted += 1;
+    }
+    Ok(extracted)
+}
+
+fn ensure_go_librespot_dlls(
+    exe_dir: &Path,
+    force_update: bool,
+    theme: &Theme,
+    logger: &AppLogger,
+    ansi_enabled: bool,
+) -> bool {
+    let missing_pkgs = missing_go_librespot_dll_packages(exe_dir, force_update);
+    if missing_pkgs.is_empty() {
+        return true;
+    }
+
+    let missing_names: Vec<&str> = if force_update {
+        GO_LIBRESPOT_DLL_PACKAGES
+            .iter()
+            .flat_map(|s| s.dlls.iter().copied())
+            .collect()
+    } else {
+        list_missing_go_librespot_dlls(exe_dir)
+    };
+
+    print_header(
+        theme,
+        ansi_enabled,
+        "Descargando librerías de audio (DLL)",
+        "Dependencias oficiales de go-librespot desde MSYS2 (~1.7 MB)",
+    );
+    println!(
+        "  {} {}",
+        theme.gray("Librerías a obtener:"),
+        theme.cyan(&missing_names.join(", "))
+    );
+    logger.log(&format!(
+        "Faltan/actualizan DLLs de go-librespot: {}",
+        missing_names.join(", ")
+    ));
+
+    let needed_pkg_names: Vec<&str> = missing_pkgs.iter().map(|s| s.package).collect();
+    println!("  {}", theme.gray("Consultando índice oficial de MSYS2 MINGW64..."));
+    let filenames = match fetch_msys2_mingw64_filenames(&needed_pkg_names) {
+        Ok(m) => m,
+        Err(e) => {
+            logger.log(&format!("Error consultando mingw64.db: {}", e));
+            println!(
+                "  {} {}",
+                theme.red("✗"),
+                theme.yellow("No se pudo consultar el repositorio de DLLs (MSYS2).")
+            );
+            return list_missing_go_librespot_dlls(exe_dir).is_empty();
+        }
+    };
+
+    for spec in missing_pkgs {
+        let missing_in_spec: Vec<&str> = if force_update {
+            spec.dlls.to_vec()
+        } else {
+            spec.dlls
+                .iter()
+                .copied()
+                .filter(|dll| !is_valid_pe_dll(&exe_dir.join(dll)))
+                .collect()
+        };
+        if missing_in_spec.is_empty() {
+            continue;
+        }
+        let Some(filename) = filenames.get(spec.package) else {
+            logger.log(&format!("Paquete no encontrado en mingw64.db: {}", spec.package));
+            continue;
+        };
+        println!(
+            "  {} {}",
+            theme.cyan("Descargando"),
+            theme.bold_white(&missing_in_spec.join(", "))
+        );
+        let url = format!("{}{}", MSYS2_MINGW64_BASE_URL, filename);
+        let pkg_bytes = match download_bytes_limited(&url, 60) {
+            Ok(b) => b,
+            Err(e) => {
+                logger.log(&format!("Error descargando {}: {}", spec.package, e));
+                continue;
+            }
+        };
+        if let Err(e) = extract_dlls_from_msys2_pkg(&pkg_bytes, &missing_in_spec, exe_dir, logger) {
+            logger.log(&format!("Error extrayendo {}: {}", spec.package, e));
+        }
+    }
+
+    let still_missing = list_missing_go_librespot_dlls(exe_dir);
+    if still_missing.is_empty() {
+        logger.log("Todas las DLLs requeridas por go-librespot están listas (6/6).");
+        println!(
+            "  {} {}",
+            theme.bold_green("✓"),
+            theme.bold_white("Librerías de audio listas.")
+        );
+        true
+    } else {
+        logger.log(&format!(
+            "Siguen faltando DLLs de go-librespot: {}",
+            still_missing.join(", ")
+        ));
+        println!(
+            "  {} {}",
+            theme.red("✗"),
+            theme.yellow(&format!("Faltan DLLs: {}", still_missing.join(", ")))
+        );
+        false
+    }
+}
+
 fn ensure_go_librespot_available(
     exe_dir: &Path,
     golib_bin: &Path,
@@ -2869,7 +3247,7 @@ fn ensure_go_librespot_available(
             .map(|m| m.len() >= MIN_GO_LIBRESPOT_BYTES)
             .unwrap_or(false);
     if valid && !force_update {
-        return true;
+        return ensure_go_librespot_dlls(exe_dir, false, theme, logger, ansi_enabled);
     }
 
     print_header(
@@ -2980,10 +3358,14 @@ fn ensure_go_librespot_available(
     let _ = fs::remove_dir_all(&extract_dir);
     if ok {
         logger.log("go-librespot.exe descargado/instalado correctamente.");
-        true
+        ensure_go_librespot_dlls(exe_dir, force_update, theme, logger, ansi_enabled)
     } else {
         logger.log("No se encontró go-librespot.exe dentro del paquete descargado.");
-        valid
+        if valid {
+            ensure_go_librespot_dlls(exe_dir, false, theme, logger, ansi_enabled)
+        } else {
+            false
+        }
     }
 }
 
@@ -3256,7 +3638,12 @@ fn run_go_librespot_speaker(
     }
     let ran_secs = started.elapsed().as_secs();
     if let Ok(st) = exit_status {
+        let code_u32 = st.code().map(|c| c as u32);
         logger.log(&format!("go-librespot.exe terminó con {} tras {}s.", st, ran_secs));
+        if code_u32 == Some(WINDOWS_STATUS_DLL_NOT_FOUND) {
+            logger.log("Error 0xC0000135 detectado (falta una DLL requerida por go-librespot.exe).");
+            return EngineExit::MissingBinary;
+        }
     }
     EngineExit::Crashed { ran_secs }
 }
