@@ -440,7 +440,7 @@ fn run_soloist_speaker(
 
     if let Ok(mut s) = ws_stop.lock() {
         *s = true;
-    }
+    };
 }
 
 fn soloist_ws_bridge(
