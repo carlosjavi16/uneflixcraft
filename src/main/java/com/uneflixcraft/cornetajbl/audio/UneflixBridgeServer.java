@@ -17,8 +17,11 @@ import org.bukkit.configuration.file.YamlConfiguration;
 import org.bukkit.entity.Player;
 import org.bukkit.inventory.ItemStack;
 
+import java.io.BufferedInputStream;
+import java.io.EOFException;
 import java.io.File;
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.net.URLDecoder;
@@ -27,8 +30,10 @@ import java.security.MessageDigest;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Puente HTTP multiusuario ("Uneflix Server") para conectar receptores externos de Spotify Connect
@@ -43,9 +48,25 @@ public class UneflixBridgeServer {
 
     private static final String DEFAULT_PLACEHOLDER_TOKEN = "cambia-este-token-secreto";
     private static final int MAX_BODY_BYTES = 16 * 1024;
+    private static final long LIVE_AUDIO_ACTIVE_WINDOW_MS = 4_000L;
+    private static final short[] SILENCE_FRAME = new short[960];
+    private static final int[] IMA_INDEX_TABLE = {
+            -1, -1, -1, -1, 2, 4, 6, 8,
+            -1, -1, -1, -1, 2, 4, 6, 8
+    };
+    private static final int[] IMA_STEP_TABLE = {
+            7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31,
+            34, 37, 41, 45, 50, 55, 60, 66, 73, 80, 88, 97, 107, 118, 130, 143,
+            157, 173, 190, 209, 230, 253, 279, 307, 337, 371, 408, 449, 494, 544, 598, 658,
+            724, 796, 876, 963, 1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066, 2272, 2499, 2749, 3024,
+            3327, 3660, 4026, 4428, 4871, 5358, 5894, 6484, 7132, 7845, 8630, 9493, 10442, 11487, 12635, 13899,
+            15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794, 32767
+    };
 
     private final CornetaJblPlugin plugin;
     private final File stateFile;
+    private final ConcurrentHashMap<String, Long> activeAudioStreams = new ConcurrentHashMap<>();
+    private final AtomicLong audioStreamSeq = new AtomicLong(1L);
 
     private HttpServer server;
     private ExecutorService httpExecutor;
@@ -85,9 +106,10 @@ public class UneflixBridgeServer {
             HttpServer http = HttpServer.create(new InetSocketAddress(host, port), 0);
             http.createContext("/status", this::handleStatus);
             http.createContext("/event", this::handleEvent);
+            http.createContext("/audio", this::handleAudioStream);
             http.createContext("/callback", this::handleSpotifyCallback);
             http.createContext("/conectar", this::handleWebConnect);
-            ExecutorService exec = Executors.newSingleThreadExecutor(r -> {
+            ExecutorService exec = Executors.newCachedThreadPool(r -> {
                 Thread t = new Thread(r, "CornetaJBL-UneflixServer");
                 t.setDaemon(true);
                 return t;
@@ -167,6 +189,8 @@ public class UneflixBridgeServer {
             pub.addProperty("server", "Uneflix Server");
             pub.addProperty("multiUser", true);
             pub.addProperty("audioReady", plugin.getVoiceBridge().isAudioReady());
+            pub.addProperty("audioStream", true);
+            pub.addProperty("audioCodec", "ima-adpcm-48k");
             sendJson(exchange, 200, pub);
             return;
         }
@@ -174,6 +198,8 @@ public class UneflixBridgeServer {
         JsonObject obj = new JsonObject();
         obj.addProperty("ok", true);
         obj.addProperty("audioReady", plugin.getVoiceBridge().isAudioReady());
+        obj.addProperty("audioStream", true);
+        obj.addProperty("audioCodec", "ima-adpcm-48k");
 
         if (auth.isGlobal()) {
             obj.addProperty("scope", "global");
@@ -253,6 +279,7 @@ public class UneflixBridgeServer {
 
         switch (action) {
             case "play" -> handlePlayAction(exchange, auth, body);
+            case "metadata" -> handleMetadataAction(exchange, auth, body);
             case "pause" -> {
                 Bukkit.getScheduler().runTask(plugin, () -> {
                     PlaybackSession s = findSession(auth);
@@ -316,18 +343,72 @@ public class UneflixBridgeServer {
         }
     }
 
+    private void handleMetadataAction(HttpExchange exchange, AuthTarget auth, JsonObject body) throws IOException {
+        String title = firstNonBlank(getString(body, "title"), "Spotify en vivo");
+        String artist = getString(body, "artist");
+        long durationMs = getOptionalLong(body, "duration_ms", "durationMs") != null
+                ? Math.max(0L, getOptionalLong(body, "duration_ms", "durationMs"))
+                : 0L;
+        String label = auth.isGlobal() ? deviceName : auth.playerLink().getDeviceName();
+        SongInfo song = new SongInfo("live", title, artist, durationMs, label);
+        Bukkit.getScheduler().runTask(plugin, () -> {
+            PlaybackSession s = findSession(auth);
+            if (s != null && s.isRunning() && s.isLiveAudio()) {
+                s.updateSongMetadata(song);
+            }
+            if (!auth.isGlobal() && auth.playerLink().getMode() == LinkMode.BLUETOOTH) {
+                Player p = Bukkit.getPlayer(auth.playerLink().getPlayerUuid());
+                if (p != null && p.isOnline()) {
+                    p.sendActionBar(TextUtil.color("&a♫ [" + label + "] &f" + TextUtil.truncate(title, 34)));
+                }
+            }
+        });
+        sendJson(exchange, 200, okJson("Metadata actualizada"));
+    }
+
     private void handlePlayAction(HttpExchange exchange, AuthTarget auth, JsonObject body) throws IOException {
+        String title = getString(body, "title");
+        String artist = getString(body, "artist");
+        String rawUrl = firstNonBlank(getString(body, "spotify_url"), getString(body, "url"));
+        boolean isLiveHint = body.has("live") && !body.get("live").isJsonNull() && body.get("live").getAsBoolean();
+        Long durOpt = getOptionalLong(body, "duration_ms", "durationMs");
+        long durationMs = durOpt != null ? Math.max(0L, durOpt) : 0L;
+
+        // Si el stream de audio real (POST /audio) está activo, no lanzar YouTube: solo actualizar metadata
+        if (isLiveHint || isLiveStreamActive(auth)) {
+            String displayTitle = title.isBlank() ? "Spotify en vivo" : title;
+            String label = auth.isGlobal() ? deviceName : auth.playerLink().getDeviceName();
+            SongInfo song = new SongInfo("live", displayTitle, artist, durationMs, label);
+            Bukkit.getScheduler().runTask(plugin, () -> {
+                PlaybackSession live = ensureLiveSession(auth, song);
+                if (live != null) live.updateSongMetadata(song);
+                if (!auth.isGlobal() && auth.playerLink().getMode() == LinkMode.BLUETOOTH) {
+                    Player p = Bukkit.getPlayer(auth.playerLink().getPlayerUuid());
+                    if (p != null && p.isOnline()) {
+                        p.sendActionBar(TextUtil.color("&a♫ [" + label + "] &f" + TextUtil.truncate(displayTitle, 34)));
+                    }
+                }
+            });
+            JsonObject res = okJson("Audio en vivo activo; metadata actualizada");
+            res.addProperty("live", true);
+            sendJson(exchange, 200, res);
+            return;
+        }
+
+        // Ignorar placeholders de Spotify DJ/media cuando estamos en modo fallback YouTube
+        if (isSpotifyPlaceholder(rawUrl, title, artist)) {
+            JsonObject res = okJson("Segmento especial de Spotify omitido en modo respaldo");
+            res.addProperty("ignored", true);
+            sendJson(exchange, 200, res);
+            return;
+        }
+
         String query = firstNonBlank(
-                getString(body, "spotify_url"),
-                getString(body, "url"),
+                rawUrl,
                 getString(body, "query")
         );
-        if (query.isBlank()) {
-            String title = getString(body, "title");
-            String artist = getString(body, "artist");
-            if (!title.isBlank()) {
-                query = artist.isBlank() ? title : artist + " - " + title;
-            }
+        if (query.isBlank() && !title.isBlank()) {
+            query = artist.isBlank() ? title : artist + " - " + title;
         }
         if (query.isBlank()) {
             sendJson(exchange, 400, errorJson("Envía 'spotify_url', 'url', 'query' o 'title' (+ 'artist')."));
@@ -344,7 +425,10 @@ public class UneflixBridgeServer {
                         + (error != null ? error.getMessage() : "null"));
                 return;
             }
-            Bukkit.getScheduler().runTask(plugin, () -> playOnTarget(auth, label, song, initialPosMs));
+            Bukkit.getScheduler().runTask(plugin, () -> {
+                if (isLiveStreamActive(auth)) return;
+                playOnTarget(auth, label, song, initialPosMs);
+            });
         });
 
         JsonObject res = okJson("Buscando y enviando canción a " + label);
@@ -352,6 +436,204 @@ public class UneflixBridgeServer {
         res.addProperty("query", finalQuery);
         if (initialPosMs > 0L) res.addProperty("position_ms", initialPosMs);
         sendJson(exchange, 202, res);
+    }
+
+    private boolean isSpotifyPlaceholder(String url, String title, String artist) {
+        String lowUrl = url != null ? url.toLowerCase() : "";
+        if (lowUrl.contains("spotify:media:")) return true;
+        String lowTitle = title != null ? title.trim().toLowerCase() : "";
+        String lowArtist = artist != null ? artist.trim().toLowerCase() : "";
+        return (lowTitle.equals("up next") || lowTitle.equals("dj")) && (lowArtist.isEmpty() || lowArtist.equals("n/a"));
+    }
+
+    private boolean isLiveStreamActive(AuthTarget auth) {
+        PlaybackSession s = findSession(auth);
+        if (s != null && s.isRunning() && s.isLiveAudio()) {
+            return System.currentTimeMillis() - s.getLastLiveFrameAtMs() < LIVE_AUDIO_ACTIVE_WINDOW_MS;
+        }
+        return false;
+    }
+
+    private String authKey(AuthTarget auth) {
+        return auth.isGlobal() ? "global" : auth.playerLink().getPlayerUuid().toString();
+    }
+
+    private PlaybackSession ensureLiveSession(AuthTarget auth, SongInfo metadata) {
+        if (auth.isGlobal()) {
+            if (linkedFixedKey != null) {
+                FixedSpeakerData data = plugin.getFixedSpeakerManager().get(linkedFixedKey);
+                if (data == null) return null;
+                return plugin.getVoiceBridge().startOrGetLiveFixedSession(data, metadata, null);
+            }
+            if (linkedBluetoothOwner != null) {
+                Player p = Bukkit.getPlayer(linkedBluetoothOwner);
+                if (p == null || !p.isOnline()) return null;
+                ItemStack bt = findBluetoothSpeaker(p);
+                if (bt == null) return null;
+                return plugin.getVoiceBridge().startOrGetLivePortableSession(p, bt, metadata);
+            }
+            return null;
+        }
+        PlayerLink link = auth.playerLink();
+        if (link.getMode() == LinkMode.FIXED && link.getFixedKey() != null) {
+            FixedSpeakerData data = plugin.getFixedSpeakerManager().get(link.getFixedKey());
+            if (data == null) return null;
+            Player owner = Bukkit.getPlayer(link.getPlayerUuid());
+            return plugin.getVoiceBridge().startOrGetLiveFixedSession(data, metadata, owner);
+        }
+        if (link.getMode() == LinkMode.BLUETOOTH) {
+            Player p = Bukkit.getPlayer(link.getPlayerUuid());
+            if (p == null || !p.isOnline()) return null;
+            ItemStack bt = findBluetoothSpeaker(p);
+            if (bt == null) return null;
+            return plugin.getVoiceBridge().startOrGetLivePortableSession(p, bt, metadata);
+        }
+        return null;
+    }
+
+    private void handleAudioStream(HttpExchange exchange) throws IOException {
+        if (!"POST".equalsIgnoreCase(exchange.getRequestMethod())) {
+            sendJson(exchange, 405, errorJson("Usa POST para /audio"));
+            return;
+        }
+        AuthTarget auth = authenticate(exchange);
+        if (auth == null) {
+            sendJson(exchange, 401, errorJson("Token inválido o ausente"));
+            return;
+        }
+        boolean hasTarget = auth.isGlobal()
+                ? (linkedFixedKey != null || linkedBluetoothOwner != null)
+                : auth.playerLink().hasSpeakerLinked();
+        if (!hasTarget) {
+            sendJson(exchange, 409, errorJson("No hay ninguna corneta vinculada."));
+            return;
+        }
+
+        String key = authKey(auth);
+        long streamId = audioStreamSeq.getAndIncrement();
+        activeAudioStreams.put(key, streamId);
+
+        String label = auth.isGlobal() ? deviceName : auth.playerLink().getDeviceName();
+        plugin.getLogger().info("[Uneflix Server] Audio en vivo conectado para " + label + " (stream #" + streamId + ").");
+
+        byte[] header = new byte[8];
+        byte[] adpcmBuf = new byte[4 + 480];
+        byte[] pcmBuf = new byte[1920];
+        long lastEnsureAttemptMs = 0L;
+        PlaybackSession cached = findSession(auth);
+        if (cached != null && !cached.isLiveAudio()) cached = null;
+
+        try (InputStream in = new BufferedInputStream(exchange.getRequestBody(), 8192)) {
+            while (running && Long.valueOf(streamId).equals(activeAudioStreams.get(key))) {
+                if (!readFullyOrEof(in, header, 8)) break;
+                if (header[0] != 'C' || header[1] != 'J' || header[2] != 'B' || header[3] != 'L') {
+                    // Resincronizar buscando el magic 'CJBL'
+                    if (!resyncMagic(in, header)) break;
+                }
+                int codec = header[4] & 0xFF;
+                int flags = header[5] & 0xFF;
+                boolean isSilence = (flags & 1) != 0;
+
+                short[] frame;
+                if (isSilence) {
+                    frame = SILENCE_FRAME;
+                } else if (codec == 1) {
+                    if (!readFullyOrEof(in, adpcmBuf, adpcmBuf.length)) break;
+                    int predictor = (short) ((adpcmBuf[0] & 0xFF) | (adpcmBuf[1] << 8));
+                    int stepIndex = adpcmBuf[2] & 0xFF;
+                    frame = decodeImaAdpcm960(adpcmBuf, 4, predictor, stepIndex);
+                } else if (codec == 2) {
+                    if (!readFullyOrEof(in, pcmBuf, pcmBuf.length)) break;
+                    frame = new short[960];
+                    for (int i = 0; i < 960; i++) {
+                        int off = i * 2;
+                        frame[i] = (short) ((pcmBuf[off] & 0xFF) | (pcmBuf[off + 1] << 8));
+                    }
+                } else {
+                    break;
+                }
+
+                long now = System.currentTimeMillis();
+                if (cached == null || !cached.isRunning() || !cached.isLiveAudio()) {
+                    cached = findSession(auth);
+                    if (cached != null && !cached.isLiveAudio()) cached = null;
+                }
+                if (cached == null && !isSilence && now - lastEnsureAttemptMs > 1500L) {
+                    lastEnsureAttemptMs = now;
+                    SongInfo fallbackMeta = new SongInfo("live", "Spotify en vivo", "", 0L, label);
+                    Bukkit.getScheduler().runTask(plugin, () -> ensureLiveSession(auth, fallbackMeta));
+                }
+                if (cached != null && cached.isRunning() && cached.isLiveAudio()) {
+                    if (isSilence) cached.markLiveHeartbeat();
+                    else cached.pushLiveFrame(frame);
+                }
+            }
+        } catch (IOException ignored) {
+        } finally {
+            activeAudioStreams.remove(key, streamId);
+            plugin.getLogger().info("[Uneflix Server] Audio en vivo desconectado para " + label + " (stream #" + streamId + ").");
+        }
+
+        try {
+            sendJson(exchange, 200, okJson("Stream finalizado"));
+        } catch (IOException ignored) {}
+    }
+
+    private boolean readFullyOrEof(InputStream in, byte[] buf, int len) throws IOException {
+        int off = 0;
+        while (off < len) {
+            int n = in.read(buf, off, len - off);
+            if (n < 0) return false;
+            off += n;
+        }
+        return true;
+    }
+
+    private boolean resyncMagic(InputStream in, byte[] header) throws IOException {
+        byte[] window = new byte[4];
+        System.arraycopy(header, 4, window, 0, 4);
+        int skipped = 0;
+        while (skipped < 65536) {
+            if (window[0] == 'C' && window[1] == 'J' && window[2] == 'B' && window[3] == 'L') {
+                System.arraycopy(window, 0, header, 0, 4);
+                return readFullyOrEof(in, header, 4);
+            }
+            int next = in.read();
+            if (next < 0) return false;
+            window[0] = window[1];
+            window[1] = window[2];
+            window[2] = window[3];
+            window[3] = (byte) next;
+            skipped++;
+        }
+        return false;
+    }
+
+    private short[] decodeImaAdpcm960(byte[] data, int offset, int predictor, int stepIndex) {
+        short[] out = new short[960];
+        int pred = predictor;
+        int idx = Math.max(0, Math.min(88, stepIndex));
+        int sampleIdx = 0;
+        for (int i = 0; i < 480; i++) {
+            int b = data[offset + i] & 0xFF;
+            for (int n = 0; n < 2; n++) {
+                int nibble = (n == 0) ? (b & 0x0F) : ((b >> 4) & 0x0F);
+                int step = IMA_STEP_TABLE[idx];
+                int diff = step >> 3;
+                if ((nibble & 4) != 0) diff += step;
+                if ((nibble & 2) != 0) diff += step >> 1;
+                if ((nibble & 1) != 0) diff += step >> 2;
+                if ((nibble & 8) != 0) pred -= diff;
+                else pred += diff;
+                if (pred > 32767) pred = 32767;
+                else if (pred < -32768) pred = -32768;
+                idx += IMA_INDEX_TABLE[nibble];
+                if (idx < 0) idx = 0;
+                else if (idx > 88) idx = 88;
+                out[sampleIdx++] = (short) pred;
+            }
+        }
+        return out;
     }
 
     private void playOnTarget(AuthTarget auth, String label, SongInfo song, long initialPosMs) {

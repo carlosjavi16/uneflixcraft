@@ -144,6 +144,37 @@ public class VoiceChatBridge implements VoicechatPlugin {
         return true;
     }
 
+    public PlaybackSession startOrGetLiveFixedSession(FixedSpeakerData data, SongInfo song, Player actor) {
+        if (data == null || serverApi == null) return null;
+        PlaybackSession existing = fixedSessions.get(data.getKey());
+        if (existing != null && existing.isRunning() && existing.isLiveAudio()) {
+            if (song != null) existing.updateSongMetadata(song);
+            return existing;
+        }
+        stopFixed(data.getKey());
+        if (!checkGlobalLimit(actor)) return null;
+
+        Location center = data.getKey().toCenterLocation();
+        if (center == null) return null;
+        float dist = (float) plugin.getConfig().getDouble("audio.distancia-jbl-fija", 48.0);
+        SongInfo initial = song != null ? song : new SongInfo("live", "Spotify en vivo", "", 0L, "Spotify");
+
+        AtomicReference<PlaybackSession> ref = new AtomicReference<>();
+        PlaybackSession session = new PlaybackSession(
+                plugin, serverApi, initial, center, dist,
+                data.getVolume(), false, false,
+                actor != null ? actor.getUniqueId() : data.getOwnerUuid(),
+                null, data.getKey(), 0L, true,
+                () -> {
+                    PlaybackSession s = ref.get();
+                    if (s != null) fixedSessions.remove(data.getKey(), s);
+                }
+        );
+        ref.set(session);
+        fixedSessions.put(data.getKey(), session);
+        return session;
+    }
+
     public void stopFixed(BlockKey key) {
         PlaybackSession existing = fixedSessions.remove(key);
         if (existing != null) existing.stop();
@@ -200,6 +231,37 @@ public class VoiceChatBridge implements VoicechatPlugin {
         ref.set(session);
         portableSessions.put(carrier.getUniqueId(), session);
         return true;
+    }
+
+    public PlaybackSession startOrGetLivePortableSession(Player carrier, ItemStack speakerItem, SongInfo song) {
+        if (carrier == null || speakerItem == null || serverApi == null) return null;
+        String uid = plugin.getItemFactory().getBluetoothUid(speakerItem);
+        PlaybackSession existing = portableSessions.get(carrier.getUniqueId());
+        if (existing != null && existing.isRunning() && existing.isLiveAudio() && uid.equals(existing.getBluetoothUid())) {
+            if (song != null) existing.updateSongMetadata(song);
+            return existing;
+        }
+        stopPortable(carrier.getUniqueId());
+        if (!checkGlobalLimit(carrier)) return null;
+
+        double vol = plugin.getItemFactory().getSpeakerVolume(speakerItem);
+        float dist = (float) plugin.getConfig().getDouble("audio.distancia-bluetooth", 18.0);
+        Location startLoc = carrier.getLocation().add(0, 1.0, 0);
+        SongInfo initial = song != null ? song : new SongInfo("live", "Spotify en vivo", "", 0L, "Spotify");
+
+        AtomicReference<PlaybackSession> ref = new AtomicReference<>();
+        PlaybackSession session = new PlaybackSession(
+                plugin, serverApi, initial, startLoc, dist,
+                vol, false, true,
+                carrier.getUniqueId(), uid, null, 0L, true,
+                () -> {
+                    PlaybackSession s = ref.get();
+                    if (s != null) portableSessions.remove(carrier.getUniqueId(), s);
+                }
+        );
+        ref.set(session);
+        portableSessions.put(carrier.getUniqueId(), session);
+        return session;
     }
 
     public void stopPortable(UUID playerUuid) {

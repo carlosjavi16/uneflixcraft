@@ -19,34 +19,36 @@ jobs:
       - name: Instalar Rust estable
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Clonar librespot oficial
+      - name: Descargar go-librespot.exe oficial (spotify.com/pair + DJ X)
         shell: pwsh
         run: |
-          if (-not (Test-Path librespot-src)) {
-            git clone --depth 1 https://github.com/librespot-org/librespot.git librespot-src
-          }
+          $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/devgianlu/go-librespot/releases/latest" -Headers @{ "User-Agent" = "CornetaSpotify-CI" }
+          $asset = $rel.assets | Where-Object { $_.name -like "*windows*amd64*.tar.gz" } | Select-Object -First 1
+          if (-not $asset) { throw "No se encontró go-librespot windows amd64 en la última release" }
+          Write-Host "Descargando $($asset.name) ($($rel.tag_name))..."
+          Invoke-WebRequest -Uri $asset.browser_download_url -OutFile go-librespot.tar.gz
+          New-Item -ItemType Directory -Force -Path golib-tmp | Out-Null
+          tar -xzf go-librespot.tar.gz -C golib-tmp
+          $bin = Get-ChildItem -Path golib-tmp -Recurse -Filter "go-librespot.exe" | Select-Object -First 1
+          if (-not $bin) { throw "No se encontró go-librespot.exe en el paquete" }
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item $bin.FullName dist/go-librespot.exe
 
       - name: Cache de Cargo (compilaciones rápidas)
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: |
             corneta-spotify-app -> target
-            librespot-src -> target
 
       - name: Compilar CornetaSpotify.exe
         working-directory: corneta-spotify-app
         run: cargo build --release
-
-      - name: Compilar librespot.exe (sin WSL, backend null + OAuth)
-        working-directory: librespot-src
-        run: cargo build --release --no-default-features --features "native-tls"
 
       - name: Empaquetar CornetaSpotify-Windows.zip
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           Copy-Item corneta-spotify-app/target/release/CornetaSpotify.exe dist/
-          Copy-Item librespot-src/target/release/librespot.exe dist/
           @"
           CornetaSpotify - Tu corneta real en la app de Spotify (CornetaJBL)
           ==================================================================
@@ -54,20 +56,24 @@ jobs:
           1. Abre CornetaSpotify.exe.
           2. En Minecraft (mirando tu JBL o llevando tu Bluetooth), escribe:
              /corneta spotify token   y haz clic en el token para copiarlo.
-             (CornetaSpotify lo detecta solo, sin pegarlo.)
-          3. CornetaSpotify descarga y ACTUALIZA solo el componente oficial de
-             Spotify (soloist.exe, ~10 MB) si falta, esta viejo o danado,
-             sin borrar tu sesion ni tu API Key.
-          4. Se abre la pagina oficial de Spotify Soloist API Key:
-             inicia sesion (pide Premium 1 vez), genera tu clave y copiala.
-             (CornetaSpotify la detecta y guarda automaticamente.)
-          5. Listo! CornetaSpotify silencia automaticamente soloist.exe en
-             Windows para que oigas la musica solo en 3D dentro de Minecraft.
+             (CornetaSpotify lo detecta solo y vuelve al frente.)
+          3. Elige como vincular tu Spotify:
+             - Metodo A (Spotify Soloist): aparece en tu telefono/app de PC.
+             - Metodo B (Navegador / DJ X): pulsa [P + Enter] para autorizar
+               en spotify.com/pair sin instalar la app de Spotify (incluye voz
+               del DJ X de Spotify).
+          4. Audio real en vivo: CornetaSpotify captura el audio directo del
+             reproductor y lo envia en 3D a Simple Voice Chat (incluye DJ,
+             podcasts y transiciones). Si el servidor o tu PC no soportan
+             stream directo, cae automaticamente al modo respaldo YouTube.
 
           Opciones extra:
-            CornetaSpotify.exe --update    Forzar actualizacion de soloist.exe
+            CornetaSpotify.exe --pair      Abrir directo en modo spotify.com/pair
+            CornetaSpotify.exe --engine soloist|golibrespot
+            CornetaSpotify.exe --no-live   Forzar modo respaldo (YouTube/SoundCloud)
+            CornetaSpotify.exe --no-mute   No silenciar el reproductor en Windows
+            CornetaSpotify.exe --update    Forzar actualizacion de motores
             CornetaSpotify.exe --reset     Empezar configuracion desde cero
-            CornetaSpotify.exe --no-mute   No silenciar soloist.exe en Windows
             CornetaSpotify.exe --verbose   Ver logs tecnicos (tambien en corneta.log)
           "@ | Set-Content -Path dist/LEEME_PRIMERO.txt -Encoding UTF8
           Compress-Archive -Path dist/* -DestinationPath CornetaSpotify-Windows.zip -Force
