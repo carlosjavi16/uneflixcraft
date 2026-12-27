@@ -5,6 +5,7 @@ import com.uneflixcraft.cornetajbl.audio.PlaybackSession;
 import com.uneflixcraft.cornetajbl.audio.SpotifyMirrorService.PendingPkce;
 import com.uneflixcraft.cornetajbl.audio.SpotifyMirrorService.PkceStartResult;
 import com.uneflixcraft.cornetajbl.audio.VolumeMath;
+import com.uneflixcraft.cornetajbl.manager.PlayerSpotifyManager.LinkMode;
 import com.uneflixcraft.cornetajbl.manager.PlayerSpotifyManager.PlayerLink;
 import com.uneflixcraft.cornetajbl.model.BlockKey;
 import com.uneflixcraft.cornetajbl.model.FixedSpeakerData;
@@ -259,12 +260,22 @@ public class CornetaCommand implements CommandExecutor, TabCompleter {
                 boolean hasMirror = link != null && link.hasMirrorCredentials();
                 boolean mirrorOn = link != null && link.isMirrorEnabled();
                 boolean hasDefaultClient = !mirror.getServerDefaultClientId().isBlank();
+                PlaybackSession activeSession = null;
+                if (link != null && link.hasSpeakerLinked()) {
+                    activeSession = link.getMode() == LinkMode.FIXED
+                            ? plugin.getVoiceBridge().getFixedSession(link.getFixedKey())
+                            : plugin.getVoiceBridge().getPortableSession(player.getUniqueId());
+                }
+                boolean liveNow = activeSession != null && activeSession.isRunning() && activeSession.isLiveAudio();
 
                 player.sendMessage(TextUtil.color("&a&l━━━ Tu Spotify • " + devName + " ━━━"));
                 player.sendMessage(TextUtil.color("&7• Corneta: " + (hasSpeaker ? "&f" + linkedSummary : "&eSin vincular")));
-                player.sendMessage(TextUtil.color("&7• Spotify: " + (hasMirror
+                player.sendMessage(TextUtil.color("&7• Audio real (DJ): " + (liveNow
+                        ? "&aActivo en vivo (Simple Voice Chat)"
+                        : (bridge.isRunning() ? "&7En espera (abre CornetaSpotify.exe)" : "&8Desactivado"))));
+                player.sendMessage(TextUtil.color("&7• Modo Espejo web: " + (hasMirror
                         ? (mirrorOn ? "&aConectado &8(" + link.getSpotifyAccountName() + ")" : "&eEn pausa &8(" + link.getSpotifyAccountName() + ")")
-                        : "&7Sin conectar")));
+                        : "&7Opcional")));
 
                 // Botones clicables para que el jugador casi no escriba nada
                 var actions = TextUtil.color("");
@@ -298,9 +309,9 @@ public class CornetaCommand implements CommandExecutor, TabCompleter {
                 }
 
                 if (bridge.isRunning()) {
-                    actions = actions.append(TextUtil.color("&b&l[Mi Token (Spotify App)]")
+                    actions = actions.append(TextUtil.color("&b&l[Mi Token (CornetaSpotify.exe)]")
                             .clickEvent(ClickEvent.runCommand("/corneta spotify token"))
-                            .hoverEvent(HoverEvent.showText(TextUtil.color("&7Auto-vincula tu corneta y copia tu token para INICIAR_CORNETAS.bat"))));
+                            .hoverEvent(HoverEvent.showText(TextUtil.color("&7Auto-vincula tu corneta y copia tu token para CornetaSpotify.exe"))));
                 }
                 player.sendMessage(actions);
             }
@@ -365,7 +376,7 @@ public class CornetaCommand implements CommandExecutor, TabCompleter {
                 player.sendMessage(TextUtil.color("&e" + tok + " &8(clic para copiar)")
                         .clickEvent(ClickEvent.copyToClipboard(tok))
                         .hoverEvent(HoverEvent.showText(TextUtil.color("&aClic para copiar tu token secreto"))));
-                player.sendMessage(TextUtil.color("&7Pásalo o ábrelo con &fINICIAR_CORNETAS.bat &7(no lo compartas)."));
+                player.sendMessage(TextUtil.color("&7Solo copia el token y vuelve a &fCornetaSpotify.exe &7(se detecta y vincula solo, incluye DJ y modo navegador)."));
             }
             case "conectar" -> {
                 if (!mirror.isMirrorFeatureEnabled()) {

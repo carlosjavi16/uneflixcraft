@@ -2,18 +2,20 @@
 
 Música en vivo desde **YouTube, SoundCloud y Spotify** en audio **3D real** vía **Simple Voice Chat**, sin Resource Packs ni mods propios.
 
-## Bocina real en la app de Spotify (Windows 1-clic, sin VPS)
-1. En Minecraft, mirando tu **JBL Fija** o llevando tu **Cornetica Bluetooth**:
+## Bocina real en Spotify (audio en vivo 3D + DJ X + modo navegador)
+1. Craftea tu **Corneta JBL Fija** o tu **Cornetica Bluetooth** (`/corneta recetas`).
+2. En Minecraft, mirando tu JBL Fija o llevando tu Bluetooth:
    ```text
    /corneta spotify token
    ```
    *(Auto-vincula tu corneta y te da tu token clicable para copiarlo).*
-2. Abre [`uneflix-spotify-bridge/INICIAR_CORNETAS.bat`](uneflix-spotify-bridge/INICIAR_CORNETAS.bat):
-   - Primera vez: instala WSL2/Ubuntu, detecta tu token del portapapeles, abre `spotify.com/pair` y guarda tu sesión solo (sin pulsar `Ctrl+C`).
-   - Días siguientes: abre `INICIAR_CORNETAS.bat` (o `ARRANCAR_TODO.bat`) y enciende todas las cornetas configuradas (hasta 6 amigos).
-   - Para agregar o gestionar amigos: abre `CONFIGURAR_AMIGOS.bat` o pulsa `M` al iniciar.
+3. Abre **`CornetaSpotify.exe`** (descargable desde GitHub Actions):
+   - Detecta tu token del portapapeles automáticamente y vuelve al frente.
+   - Envía **audio real en vivo** (incluye voz del **DJ de Spotify**, podcasts y transiciones) directo a **Simple Voice Chat** en 3D.
+   - Si no aparece la bocina en el teléfono o no tienes Spotify instalado, pulsa **`[P + Enter]`** para autorizar en el navegador (`spotify.com/pair`) con **DJ X nativo**, o **`[W + Enter]`** para Spotify Web.
+   - Si no hay audio directo disponible, cae automáticamente al modo respaldo (YouTube/SoundCloud).
 
-Más detalles (incluyendo opción VPS Linux) en [`uneflix-spotify-bridge/LEEME.md`](uneflix-spotify-bridge/LEEME.md).
+*(Opcional: guía legacy de VPS Linux / Docker en [`uneflix-spotify-bridge/LEEME.md`](uneflix-spotify-bridge/LEEME.md)).*
 
 ## Comandos (`/corneta`)
 - `/corneta quemar <enlace o nombre>` — Quema YouTube, SoundCloud o Spotify en tu Disco Virgen.

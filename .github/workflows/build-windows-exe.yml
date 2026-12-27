@@ -22,6 +22,7 @@ jobs:
       - name: Descargar go-librespot.exe oficial (spotify.com/pair + DJ X)
         shell: pwsh
         run: |
+          $ProgressPreference = 'SilentlyContinue'
           $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/devgianlu/go-librespot/releases/latest" -Headers @{ "User-Agent" = "CornetaSpotify-CI" }
           $asset = $rel.assets | Where-Object { $_.name -like "*windows*amd64*.tar.gz" } | Select-Object -First 1
           if (-not $asset) { throw "No se encontró go-librespot windows amd64 en la última release" }
