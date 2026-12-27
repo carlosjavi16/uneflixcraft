@@ -3476,7 +3476,7 @@ fn run_go_librespot_speaker(
 
     let mut cmd = Command::new(golib_bin);
     cmd.current_dir(exe_dir)
-        .args(["-config_dir", "golibrespot_data"])
+        .args(["--config_dir", "golibrespot_data"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
