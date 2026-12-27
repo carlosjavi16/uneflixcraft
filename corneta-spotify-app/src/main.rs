@@ -395,7 +395,7 @@ fn link_spotify_oauth(exe_dir: &Path, librespot_bin: &Path, server_url: &str, fr
     println!("  (Se abrira tu navegador automaticamente; inicia sesion y acepta)");
     println!("================================================================");
 
-    let mut child = match spawn_librespot(exe_dir, librespot_bin, server_url, friend, &rel_cache) {
+    let mut child = match spawn_librespot(exe_dir, librespot_bin, server_url, friend, &rel_cache, true) {
         Ok(c) => c,
         Err(e) => {
             println!("[ERROR] No se pudo iniciar librespot.exe: {}", e);
@@ -463,7 +463,7 @@ fn start_all_speakers(exe_dir: &Path, librespot_bin: &Path, cfg: &AppConfig) {
             continue;
         }
         let rel_cache = format!("cache/amigo{}", friend.id);
-        match spawn_librespot(exe_dir, librespot_bin, &cfg.server_url, friend, &rel_cache) {
+        match spawn_librespot(exe_dir, librespot_bin, &cfg.server_url, friend, &rel_cache, false) {
             Ok(mut child) => {
                 let opened = Arc::new(Mutex::new(HashSet::<String>::new()));
                 let tag = friend.name.clone();
@@ -528,6 +528,7 @@ fn spawn_librespot(
     server_url: &str,
     friend: &FriendConfig,
     rel_cache: &str,
+    enable_oauth: bool,
 ) -> io::Result<Child> {
     let self_name = env::current_exe()
         .ok()
@@ -542,27 +543,29 @@ fn spawn_librespot(
         path_val = format!("{};{}", path_val, existing_path);
     }
 
-    Command::new(librespot_bin)
-        .current_dir(exe_dir)
-        .args([
-            "--name",
-            &friend.name,
-            "--device-type",
-            "speaker",
-            "--backend",
-            "null",
-            "--bitrate",
-            "96",
-            "--disable-discovery",
-            "--enable-oauth",
-            "--oauth-port",
-            "0",
-            "--cache",
-            rel_cache,
-            "--onevent",
-            &onevent_cmd,
-        ])
-        .env("PATH", path_val)
+    let mut cmd = Command::new(librespot_bin);
+    cmd.current_dir(exe_dir).args([
+        "--name",
+        &friend.name,
+        "--device-type",
+        "speaker",
+        "--backend",
+        "null",
+        "--bitrate",
+        "96",
+        "--disable-discovery",
+        "--cache",
+        rel_cache,
+        "--onevent",
+        &onevent_cmd,
+    ]);
+    if enable_oauth {
+        // Sin --oauth-port 0: librespot usa su puerto local por defecto (5588)
+        // para atrapar automaticamente la redireccion de Spotify en el navegador.
+        cmd.arg("--enable-oauth");
+    }
+
+    cmd.env("PATH", path_val)
         .env("CORNETA_MODE", "event")
         .env("CORNETA_SERVER_URL", server_url.trim_end_matches('/'))
         .env("CORNETA_TOKEN", &friend.token)
@@ -581,8 +584,17 @@ fn watch_oauth_stream<R: io::Read>(stream: R, opened: Arc<Mutex<HashSet<String>>
                 println!("       (Si no se abrio, entra a: {})", url);
                 open_url_in_browser(&url);
             }
-        } else if line.contains("Authenticated") || line.contains("authenticated") || line.contains("ERROR") || line.contains("error") {
-            println!("  {}", line);
+        } else {
+            let low = line.to_lowercase();
+            if low.contains("authenticated")
+                || low.contains("error")
+                || low.contains("failed")
+                || low.contains("warn")
+                || low.contains("5588")
+                || low.contains("oauth")
+            {
+                println!("  {}", line);
+            }
         }
     }
 }
