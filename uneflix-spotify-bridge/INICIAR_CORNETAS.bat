@@ -49,7 +49,7 @@ echo ================================================================
 echo   PRIMERA VEZ: Instalando Ubuntu gratis en Windows (WSL2)
 echo ================================================================
 echo.
-echo   1. Windows te pedira permiso de Administrador -> pulsa SI.
+echo   1. Windows te pedira permiso de Administrador: pulsa SI.
 echo   2. Espera a que termine la descarga.
 echo   3. Si Windows te pide reiniciar la PC, reiniciala.
 echo   4. Cuando abra Ubuntu, te pedira crear un usuario y una

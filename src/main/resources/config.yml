@@ -1,0 +1,68 @@
+# ============================================================
+#   CornetaJBL v2.5 - UneflixCraft (YouTube + SoundCloud + Spotify + SVC)
+# ============================================================
+# Resumen rápido:
+#   - Discos: /corneta quemar <enlace o nombre> (YouTube, SoundCloud o Spotify).
+#   - Bocina real en Spotify App: activa uneflix-server + abre uneflix-spotify-bridge/INICIAR_CORNETAS.bat
+#   - Jugadores en Minecraft: /corneta spotify token (auto-vincula corneta y copia token).
+
+prefijo: "&c&l[&f&lCorneta&4&lJBL&c&l] &r"
+
+youtube:
+  cipher-url: "https://cipher.kikkia.dev/"
+  cipher-password: ""
+  max-duracion-minutos: 20
+  timeout-busqueda-segundos: 15
+  # Si YouTube pide login desde el hosting, busca la misma canción en SoundCloud.
+  fallback-soundcloud: true
+  # "youtube" (con fallback a SoundCloud) o "soundcloud"
+  fuente-busqueda-defecto: "youtube"
+  # OAuth2 de YouTube (usa siempre una cuenta secundaria de Google).
+  oauth-habilitado: false
+  oauth-refresh-token: ""
+  # Opcional (avanzado)
+  po-token: ""
+  visitor-data: ""
+
+audio:
+  distancia-bluetooth: 18.0
+  distancia-jbl-fija: 48.0
+  volumen-defecto: 0.50
+  curva-volumen: "logaritmica"
+  exponente-curva: 2.0
+  ganancia-maxima: 1.0
+  max-reproducciones-simultaneas: 6
+  holograma-jbl-fija: true
+  particulas-musica: true
+  avisar-sin-voicechat: true
+
+spotify:
+  # Modo Espejo (opcional, por PKCE sin VPS/WSL)
+  espejo:
+    habilitado: true
+    client-id-servidor: ""
+    redirect-uri: "http://127.0.0.1:8989/login"
+    intervalo-segundos: 5
+    solo-online: true
+
+  # Puente Spotify Connect (bocina real en la app de Spotify vía go-librespot)
+  uneflix-server:
+    habilitado: false
+    host: "0.0.0.0"
+    puerto: 8765
+    url-publica: ""
+    prefijo-dispositivo-jugador: "Corneta de "
+    nombre-dispositivo: "Corneta Uneflix"
+    # Opcional: token global admin (vacío = solo tokens personales por jugador)
+    token: ""
+
+discos:
+  segundos-quemado: 3.5
+  cooldown-quemado-segundos: 5
+  permitir-requemar: false
+  permitir-jukebox-vanilla: false
+
+crafteos:
+  habilitar-disco-virgen: true
+  habilitar-cornetica-bluetooth: true
+  habilitar-corneta-jbl-fija: true

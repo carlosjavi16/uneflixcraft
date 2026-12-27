@@ -13,7 +13,7 @@ __pycache__/
 *.pyc
 
 # Secretos locales (contiene tu oauth-refresh-token personal de YouTube)
-config.yml
+/config.yml
 .env
 config.json
 cache/
